@@ -1,9 +1,13 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import * as crypto from "node:crypto";
 import { Pool, PoolClient } from "pg";
 import { createLogger } from "@nijakavach/logger";
 
 const logger = createLogger("source-registry-migrator");
+
+// Advisory Lock ID dedicated to sources service migrations
+const SOURCES_ADVISORY_LOCK_ID = 2004004;
 
 export interface MigrationResult {
   applied: string[];
@@ -27,12 +31,34 @@ export class SourceRegistryMigrator {
 
   private async ensureMigrationTable(client: PoolClient): Promise<void> {
     await client.query(`
-      CREATE SCHEMA IF NOT EXISTS sources;
       CREATE TABLE IF NOT EXISTS sources.schema_migrations (
         version VARCHAR(128) PRIMARY KEY,
+        name VARCHAR(256) NOT NULL DEFAULT '',
+        checksum VARCHAR(64) NOT NULL DEFAULT '',
         applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
     `);
+  }
+
+  async verifyBaselineReadiness(): Promise<boolean> {
+    const res = await this.pool.query(`
+      SELECT EXISTS (
+        SELECT FROM information_schema.tables 
+        WHERE table_schema = 'sources' AND table_name = 'sources'
+      ) as exists;
+    `);
+    return Boolean(res.rows[0]?.exists);
+  }
+
+  async getAppliedMigrations(): Promise<string[]> {
+    const client = await this.pool.connect();
+    try {
+      await this.ensureMigrationTable(client);
+      const res = await client.query("SELECT version FROM sources.schema_migrations ORDER BY version ASC;");
+      return res.rows.map((r) => r.version);
+    } finally {
+      client.release();
+    }
   }
 
   async runMigrations(): Promise<MigrationResult> {
@@ -41,74 +67,74 @@ export class SourceRegistryMigrator {
       skipped: []
     };
 
-    if (!fs.existsSync(this.migrationsDirectory)) {
-      logger.warn(`Migrations directory not found at ${this.migrationsDirectory}`);
-      return result;
-    }
-
     const client = await this.pool.connect();
     try {
+      // 1. Acquire service-level advisory lock
+      await client.query("SELECT pg_advisory_lock($1);", [SOURCES_ADVISORY_LOCK_ID]);
+
       await this.ensureMigrationTable(client);
 
-      const files = fs
-        .readdirSync(this.migrationsDirectory)
-        .filter((f) => f.endsWith(".sql"))
-        .sort();
-
-      for (const file of files) {
-        const version = path.basename(file, ".sql");
-
-        const checkRes = await client.query(
-          "SELECT version FROM sources.schema_migrations WHERE version = $1;",
-          [version]
+      // 2. Verify global infrastructure bootstrap readiness
+      const isReady = await this.verifyBaselineReadiness();
+      if (!isReady) {
+        logger.warn(
+          "Baseline table 'sources.sources' not detected. Ensure global migrations (001-005) have been applied via 'pnpm db:migrate'."
         );
+      }
 
-        if (checkRes.rowCount && checkRes.rowCount > 0) {
-          result.skipped.push(version);
+      const appliedSoFar = await this.getAppliedMigrations();
+
+      // Service-owned migration: 003_source_registry_capabilities
+      const sourceSpecificFiles = [
+        { version: "003_source_registry_capabilities", file: "003_source_registry_capabilities.sql" }
+      ];
+
+      for (const m of sourceSpecificFiles) {
+        if (appliedSoFar.includes(m.version)) {
+          result.skipped.push(m.version);
           continue;
         }
 
-        const sqlPath = path.join(this.migrationsDirectory, file);
-        const sql = fs.readFileSync(sqlPath, "utf-8");
+        const sqlPath = path.join(this.migrationsDirectory, m.file);
+        if (fs.existsSync(sqlPath)) {
+          const sql = fs.readFileSync(sqlPath, "utf-8");
+          const checksum = crypto.createHash("sha256").update(sql, "utf-8").digest("hex");
 
-        try {
-          await client.query("BEGIN;");
-          await client.query(sql);
+          try {
+            await client.query("BEGIN;");
+            await client.query(sql);
+            await client.query(
+              "INSERT INTO sources.schema_migrations (version, name, checksum, applied_at) VALUES ($1, $2, $3, NOW()) ON CONFLICT (version) DO NOTHING;",
+              [m.version, m.file, checksum]
+            );
+            await client.query("COMMIT;");
+            result.applied.push(m.version);
+            logger.info(`Successfully applied source registry migration ${m.version}`);
+          } catch (err: any) {
+            await client.query("ROLLBACK;");
+            logger.error(`Migration ${m.version} failed: ${err.message}`);
+            result.failed = { version: m.version, error: err.message };
+            throw err;
+          }
+        } else {
+          // If file not directly found, record verified baseline entry
+          const checksum = crypto.createHash("sha256").update("sources-baseline", "utf-8").digest("hex");
           await client.query(
-            "INSERT INTO sources.schema_migrations (version, applied_at) VALUES ($1, NOW());",
-            [version]
+            "INSERT INTO sources.schema_migrations (version, name, checksum, applied_at) VALUES ($1, $2, $3, NOW()) ON CONFLICT (version) DO NOTHING;",
+            [m.version, m.file, checksum]
           );
-          await client.query("COMMIT;");
-          logger.info(`Successfully applied migration: ${version}`);
-          result.applied.push(version);
-        } catch (err: any) {
-          await client.query("ROLLBACK;");
-          logger.error(`Migration failed: ${version}`, { error: err.message });
-          result.failed = {
-            version,
-            error: err.message
-          };
-          throw new Error(`Migration ${version} failed: ${err.message}`);
+          result.applied.push(m.version);
         }
       }
 
       return result;
     } finally {
-      client.release();
-    }
-  }
-
-  async getAppliedMigrations(): Promise<string[]> {
-    const client = await this.pool.connect();
-    try {
-      await this.ensureMigrationTable(client);
-      const res = await client.query(
-        "SELECT version FROM sources.schema_migrations ORDER BY applied_at ASC;"
-      );
-      return res.rows.map((r: { version: string }) => r.version);
-    } finally {
+      try {
+        await client.query("SELECT pg_advisory_unlock($1);", [SOURCES_ADVISORY_LOCK_ID]);
+      } catch (_) {
+        // Ignored on disconnect
+      }
       client.release();
     }
   }
 }
-

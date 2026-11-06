@@ -293,12 +293,62 @@ Responsible for cataloging lawful public directories, lead aggregators, opt-out 
 - **`sources.outbox_messages`**: Transactional outbox for source registry events (`sources.source.created`, `sources.capability.updated`, `sources.source.retired`).
 
 #### 4. Discovery Domain (`discovery`)
-Responsible for asynchronous scan orchestration, execution state tracking, and source-level checks.
-- **`discovery.scans`**: High-level consumer discovery scan jobs. Columns: `id` (UUID PK), `user_id` (UUID conceptual link), `status` (CHECK: `QUEUED`, `IN_PROGRESS`, `COMPLETED`, `FAILED`, `CANCELLED`), `total_targets` (INT), `completed_targets` (INT), `initiated_at`, `completed_at`.
+Responsible for asynchronous scan orchestration, execution state tracking, evidence recording, and source-level checks. Persisted in PostgreSQL 16 schema `discovery` under the least-privilege `discovery_svc_role` (enhanced in Migration 006).
+
+- **`discovery.scans`**: High-level consumer discovery scan jobs. Columns: `id` (UUID PK), `user_id` (UUID conceptual link to `user_consent.user_profiles`), `identifier_id` (UUID conceptual link to `user_consent.personal_identifiers`), `identifier_type` (VARCHAR(32), e.g. `PHONE_NUMBER`), `identifier_fingerprint` (VARCHAR(64)), `status` (CHECK: `REQUESTED`, `ELIGIBILITY_CHECK`, `QUEUED`, `SCHEDULED`, `RUNNING`, `COMPLETED`, `PARTIALLY_COMPLETED`, `FAILED`, `REJECTED`, `CANCELLED`), `total_sources` (INT DEFAULT 0), `completed_sources` (INT DEFAULT 0), `candidates_found` (INT DEFAULT 0), `failure_reason` (TEXT), `cancellation_reason` (TEXT), `cancelled_at` (TIMESTAMPTZ), `correlation_id` (VARCHAR(64)), `created_at`, `started_at`, `completed_at`.
 - **`discovery.scan_targets`**: Identifier targets participating in a scan. Columns: `id` (UUID PK), `scan_id` (FK -> `scans.id`), `identifier_id` (UUID conceptual link to `user_consent.personal_identifiers`), `identifier_fingerprint` (VARCHAR(64)), `status` (CHECK: `PENDING`, `IN_PROGRESS`, `DONE`, `FAILED`).
-- **`discovery.source_checks`**: Traceable check of one source for one target. Columns: `id` (UUID PK), `scan_id` (FK -> `scans.id`), `source_id` (UUID conceptual link to `sources.sources`), `identifier_fingerprint` (VARCHAR(64)), `status` (CHECK: `QUEUED`, `IN_PROGRESS`, `COMPLETED`, `FAILED`, `RETRYING`, `RATE_LIMITED`), `retry_count`, `failure_reason`, `started_at`, `completed_at`.
-- **`discovery.scan_results`**: Raw findings from a check. Columns: `id` (UUID PK), `source_check_id` (FK -> `source_checks.id`), `found_exposure` (BOOLEAN), `raw_evidence_s3_key` (VARCHAR), `evidence_sha256` (VARCHAR(64)), `result_metadata` (JSONB), `observed_at`.
+- **`discovery.source_checks`**: Traceable, individual check of one source for one scan. Columns: `id` (UUID PK), `scan_id` (FK -> `scans.id` ON DELETE CASCADE), `source_id` (UUID conceptual link to `sources.sources`), `identifier_fingerprint` (VARCHAR(64)), `status` (CHECK: `QUEUED`, `IN_PROGRESS`, `COMPLETED`, `FAILED`, `RATE_LIMITED`, `CANCELLED`, `SOURCE_UNAVAILABLE`, `SOURCE_RESTRICTED`), `attempt_count` (INT DEFAULT 0), `max_retries` (INT DEFAULT 3), `failure_reason` (TEXT), `diagnostic_metadata` (JSONB DEFAULT '{}'), `started_at`, `completed_at`, `created_at`.
+- **`discovery.scan_results`**: Evidence-backed candidate matches discovered during a source check. Columns: `id` (UUID PK), `scan_id` (FK -> `scans.id` ON DELETE CASCADE), `source_check_id` (FK -> `source_checks.id` ON DELETE CASCADE), `source_id` (UUID conceptual link to `sources.sources`), `match_status` (CHECK: `MATCH_CANDIDATE`, `MATCH_CONFIRMED`, `NO_MATCH`, `UNABLE_TO_VERIFY`, `SOURCE_UNAVAILABLE`, `SOURCE_RESTRICTED`, `EXECUTION_FAILED`), `confidence_level` (CHECK: `LOW`, `MEDIUM`, `HIGH`), `review_status` (CHECK: `PENDING_REVIEW`, `CONFIRMED_BY_USER`, `DISMISSED_BY_USER`), `evidence_digest_sha256` (VARCHAR(64) cryptographic digest of raw finding), `observed_url` (TEXT), `raw_snippet` (TEXT), `metadata` (JSONB DEFAULT '{}'), `first_discovered_at` (TIMESTAMPTZ DEFAULT NOW()), `last_checked_at` (TIMESTAMPTZ DEFAULT NOW()), `created_at`.
+- **`discovery.schema_migrations`**: Service-specific migration tracking table. Columns: `version` (VARCHAR(64) PK), `name` (VARCHAR(256)), `applied_at` (TIMESTAMPTZ).
+- **`discovery.outbox_messages`**: Transactional outbox for discovery domain events (`discovery.scan.requested`, `discovery.scan.cancelled`, `discovery.scan.rejected`, `discovery.source_check.dispatched`, `discovery.source_check.completed`, `discovery.result.candidate_found`).
+
+##### Discovery Scan Lifecycle State Machine
+```mermaid
+stateDiagram-v2
+    [*] --> REQUESTED
+    REQUESTED --> ELIGIBILITY_CHECK
+    ELIGIBILITY_CHECK --> QUEUED: Identifier Verified & DPDP Consent Active & Sources Operational
+    ELIGIBILITY_CHECK --> REJECTED: Unverified Identifier / Missing Consent / No Sources
+    QUEUED --> RUNNING: Worker Execution Started
+    QUEUED --> CANCELLED: User Requested Cancellation
+    RUNNING --> COMPLETED: All Source Checks Completed Successfully
+    RUNNING --> PARTIALLY_COMPLETED: Subset of Sources Succeeded
+    RUNNING --> FAILED: Critical Failure During Scan
+    RUNNING --> CANCELLED: Scan Cancelled During Execution
+    COMPLETED --> [*]
+    PARTIALLY_COMPLETED --> [*]
+    FAILED --> [*]
+    REJECTED --> [*]
+    CANCELLED --> [*]
+```
+
+##### Discovery Match Status Taxonomy
+- **`MATCH_CANDIDATE`**: Potential exposure candidate discovered. Never presented as a confirmed exposure to the user.
+- **`MATCH_CONFIRMED`**: User has explicitly confirmed the match candidate belongs to them during the Review stage.
+- **`NO_MATCH`**: Source check executed successfully with zero matches detected.
+- **`UNABLE_TO_VERIFY`**: Source was reachable but data could not be parsed or verified.
+- **`SOURCE_UNAVAILABLE`**: Source was temporarily unreachable or in degraded health.
+- **`SOURCE_RESTRICTED`**: Source blocked query due to rate limits or access policy restrictions.
+- **`EXECUTION_FAILED`**: Worker threw an unhandled execution error.
 - **`discovery.outbox_messages`**: Transactional outbox for discovery events.
+
+##### Asynchronous Job Dispatch, Worker Circuit Breaking & Scan Reconciliation (Milestone 5.1)
+1. **Transactional Job Enqueueing**: When a scan is created via `POST /v1/scans`, individual `SOURCE_CHECK_DISPATCHED` jobs are written to `discovery.outbox_messages` within the same PostgreSQL transaction (`withTransaction`) as the scan and source check records.
+2. **Outbox Dispatcher (`OutboxDispatcherService`)**: Polling background service claims pending records using `SELECT ... FOR UPDATE SKIP LOCKED` to prevent duplicate concurrent processing across horizontal pods. Publishes directly to RabbitMQ direct exchange (`nijakavach.jobs.direct`, routing key: `discovery.source-check`) with publisher confirmations.
+3. **RabbitMQ Broker Topology**:
+   - Exchange: `nijakavach.jobs.direct` (durable direct exchange)
+   - Queue: `nijakavach.discovery.source-checks` (durable work queue, prefetch: 10)
+   - Dead Letter Exchange: `nijakavach.jobs.dlx` with queue `nijakavach.jobs.dlq` for unprocessable or poisoned messages.
+4. **Worker Orchestration (`DiscoveryJobConsumer`)**:
+   - **Schema Contract Validation**: Validates message payloads against `DiscoveryJobSchema`.
+   - **Consumer-side Idempotency**: Deduplicates redeliveries via TTL in-memory tracker (24h eviction window).
+   - **Live Scan & Consent Pre-Verification**: Queries `GET /v1/scans/:id` prior to executing adapters. If scan is cancelled or terminal, execution aborts immediately without calling third-party endpoints.
+   - **3-State Circuit Breaker (`CircuitBreaker`)**: Per-source circuit breaker tracks consecutive failures. Trips to `OPEN` on 5 consecutive failures, entering a 30s cooldown. Returns `SOURCE_UNAVAILABLE` immediately during `OPEN` state.
+   - **Adaptive Retry & Backoff**: Exponential backoff with full jitter formula: `delay = Math.floor(Math.random() * (Math.min(maxDelay, baseDelay * 2^attempt)))`.
+5. **Hardened Result Ingress & Reconciliation**:
+   - `POST /v1/scans/:id/results` rejects results for terminal scans with `409 Conflict`.
+   - Source check idempotency guards prevent duplicate candidate counter increments.
+   - `ScanReconciler` automatically transitions scan from `RUNNING` to `COMPLETED` (all checks succeeded), `PARTIALLY_COMPLETED` (at least 1 succeeded and 1 failed), `FAILED` (all failed), or `CANCELLED`, recording a final `nijakavach.discovery.scan.completed` outbox event.
 
 #### 5. Case Management Domain (`cases`)
 Responsible for authoritative exposure lifecycle states, user match reviews, and cryptographic evidence metadata.
@@ -400,45 +450,55 @@ erDiagram
 1. **`001_initial_schema_and_roles.sql`**: Provisions all 9 logical schemas (`CREATE SCHEMA IF NOT EXISTS`), provisions isolated database login roles (`CREATE ROLE ... WITH LOGIN`), revokes public schema permissions, and grants schema-level privileges.
 2. **`002_core_domain_tables.sql`**: Establishes `pgcrypto` extension, creates core domain tables, defines UUID primary keys, check constraints, default timestamps, intra-schema foreign keys with cascade policies, dedicated transactional outbox tables, and access indexes.
 3. **`003_source_registry_capabilities.sql`**: Expands `sources` schema with enterprise metadata (`display_name`, `country`, `industry`), broader category classification, independent capability lifecycle & verification tracking (`source_capabilities`), evidence records (`source_evidence`), safe integrations without scraping (`source_integrations`), privacy/terms policies (`source_policies`), and statutory removal procedures (`source_removal_procedures`).
-4. **`seeds/dev-seed.sql`**: Idempotently seeds verified Indian public directories and initial research candidates under strict UNVERIFIED status.
+4. **`004_core_persistence_extensions.sql`**: Extends identity domain tables (`full_name`, `roles` in `identity.accounts`), user consent domain tables (`verification_code` in `user_consent.personal_identifiers`, `status`, `revocation_reason` in `user_consent.authorisation_records`, `reason` in `user_consent.data_deletion_requests`), and provisions isolated schema migration ledgers (`identity.schema_migrations`, `user_consent.schema_migrations`, `audit.schema_migrations`) with least-privilege role permissions.
+5. **`005_service_role_grants_and_invariants.sql`**: Grants table-level permissions and default privileges to all service roles on their respective schemas, establishes append-only access controls for `audit_svc_role` (denying `UPDATE`, `DELETE`, `TRUNCATE`), and provisions `public.schema_migrations` for global infrastructure tracking.
+6. **`seeds/dev-seed.sql`**: Idempotently seeds verified Indian public directories and initial research candidates under strict UNVERIFIED status.
 
 #### Migration Execution & Tooling
-- Executed via `pnpm db:migrate` (`scripts/init-db.ts`), which runs full static DDL validation and executes SQL against PostgreSQL.
-- Seeding executed via `pnpm db:seed` (`scripts/seed-db.ts`).
+- **Global Infrastructure Bootstrap**: Executed via `pnpm db:migrate` (`scripts/init-db.ts`), which runs full static DDL validation and executes SQL against PostgreSQL using the administrative database role (`postgres`). Concurrency is protected using global advisory lock `184920412`, and version integrity is verified via SHA-256 checksums in `public.schema_migrations`.
+- **Seeding**: Executed via `pnpm db:seed` (`scripts/seed-db.ts`).
 - Schema migrations employ `IF NOT EXISTS` guards, guaranteeing idempotent reproducibility.
 - Rollbacks adhere to a **forward-only** migration philosophy: schema modifications or deprecations are applied via subsequent forward migrations rather than destructive rollbacks in production.
 
-#### Source Registry Persistence Architecture (`apps/source-registry-service`)
-The Source Registry Service features a production-grade PostgreSQL persistence layer utilizing the dedicated `sources` schema and `sources_svc_role`:
-1. **Connection Pooling & Least-Privilege Session Setup**:
-   - Implemented via `pg.Pool` (`src/db/pool.ts`) configured with connection limit (`max: 10`), idle timeout (30,000ms), and connection acquisition timeout (5,000ms).
-   - Enforces a statement timeout (`statement_timeout = '10000'`) on every newly checked-out client to eliminate rogue runaway locks.
-   - Automatically sets search path to `SET search_path TO sources, public` ensuring queries target the correct schema without cross-tenant contamination.
-   - Default service connection string: `postgresql://sources_svc_role:sources_dev_pwd@localhost:5432/nijakavach_dev?schema=sources`.
-2. **Repository Abstraction Layer**:
-   - Clean separation of interface and implementation via `src/repositories/interfaces.ts`:
-     - `ISourceRepository`: CRUD, slug lookups, operational status filtering, pagination, and retirement.
-     - `ISourceCapabilityRepository`: Granular discovery/removal capability management and verification updates.
-     - `ISourceEvidenceRepository`: Evidence tracking, URL/SHA256 digests, and dispute management.
-     - `ISourceIntegrationRepository`: Non-scraping integration definitions (API, Email, Webform).
-     - `ISourcePolicyRepository`: Grievance Officer details and statutory policy linkages.
-     - `ISourceRemovalProcedureRepository`: DPDP Sec 12 statutory instructions and turnaround SLAs.
-     - `ISourceHealthRepository`: Heartbeat telemetry and probe history.
-     - `IOutboxRepository`: Local transactional outbox publishing.
-     - `IAuditRepository`: Local audit event recording.
-   - `PostgresSourceRepository` implementations (`src/repositories/postgres-repositories.ts`) utilize strictly parameterized SQL queries (`$1, $2, ...`), mapping raw database rows to strongly-typed domain models.
-3. **Atomic Multi-Repository Transactions (`withTransaction`)**:
-   - `withTransaction(pool, callback)` manages client checkout, executes `BEGIN`, passes the active transaction client to repository methods, and executes `COMMIT` or `ROLLBACK` on error.
-   - Guarantees atomicity across multi-entity mutations:
-     - Creating a source simultaneously writes the source, initial capabilities, audit trail, and outbox event (`sources.source.created`).
-     - Updating a capability status atomically persists capability state, an audit entry, and a transactional outbox message (`sources.capability.updated`).
-     - Disputing evidence atomically sets dispute metadata, marks the parent source `DISPUTED`, logs an audit entry, and emits an outbox event.
-4. **Service-Level Schema Migrator (`SourceRegistryMigrator`)**:
-   - `src/db/migrator.ts` tracks executed migrations in `sources.schema_migrations` (`version VARCHAR(64) PRIMARY KEY`, `name VARCHAR(256)`, `applied_at TIMESTAMPTZ`).
-   - Automatically inspects and applies SQL migration scripts idempotently on service boot before serving traffic.
-5. **Dual-Mode Testing & Offline Fallback**:
-   - `createRepositories(usePostgres, pool)` initializes either `PostgresRepositories` or structural `MemoryRepositories` implementing the identical contracts.
-   - When PostgreSQL is unavailable or in lightweight local unit test runs (`USE_POSTGRES=false`), the service operates seamlessly in-memory while integration test suites explicitly verify PostgreSQL connectivity without masking offline infrastructure.
+#### Migration Ownership & Decoupling Model
+
+NIJAKAVACH strictly separates **Global Infrastructure Migrations** from **Service-Owned Migrations**:
+1. **Global Migrations (001 - 005)**: Handled exclusively by the central migration pipeline (`scripts/init-db.ts`). These create schemas, provision roles, create cross-domain tables, and apply baseline grants. Restricted service runtime roles **never** execute these files.
+2. **Service-Owned Migrations**: Managed by each service's individual migrator (`IdentityMigrator`, `UserConsentMigrator`, `AuditMigrator`, `SourceRegistryMigrator`). Each migrator:
+   - Acquires a dedicated PostgreSQL advisory lock (`2001001` for identity, `2002002` for user consent, `2003003` for audit, `2004004` for sources).
+   - Verifies baseline schema readiness (confirming global bootstrap has occurred).
+   - Modifies **only** that service's assigned schema and tracks version history in `<schema>.schema_migrations`.
+   - Never attempts to create database roles, alter foreign schemas, or recreate global tables.
+
+#### Core Services Persistence Architecture & Least-Privilege Scoping
+
+All 4 active core domain services (`identity-service`, `user-service`, `audit-service`, `source-registry-service`) implement genuine PostgreSQL persistence with dedicated connection pools, parameterized SQL queries, explicit transaction boundaries (`withTransaction`), isolated repository interfaces, and autonomous schema migrators.
+
+| Service | Schema | Restricted Role | Default Connection URL | Migrator Ledger |
+| :--- | :--- | :--- | :--- | :--- |
+| **Identity Service** | `identity` | `identity_svc_role` | `postgresql://identity_svc_role:identity_dev_pwd@localhost:5432/nijakavach_dev?schema=identity` | `identity.schema_migrations` |
+| **User & Consent Service** | `user_consent` | `user_svc_role` | `postgresql://user_svc_role:user_dev_pwd@localhost:5432/nijakavach_dev?schema=user_consent` | `user_consent.schema_migrations` |
+| **Audit Service** | `audit` | `audit_svc_role` | `postgresql://audit_svc_role:audit_dev_pwd@localhost:5432/nijakavach_dev?schema=audit` | `audit.schema_migrations` |
+| **Source Registry Service** | `sources` | `sources_svc_role` | `postgresql://sources_svc_role:sources_dev_pwd@localhost:5432/nijakavach_dev?schema=sources` | `sources.schema_migrations` |
+
+##### 1. Connection Pooling & Security Scoping (`src/db/pool.ts` across services)
+- Configured via `pg.Pool` with connection pool caps (`max: 10`), idle timeouts (30,000ms), and connection acquisition timeouts (5,000ms).
+- Enforces per-client statement timeouts (`SET statement_timeout = '10000'`) on checkout to prevent runaway table locks.
+- Sets per-service search path (e.g., `SET search_path TO identity, public`) ensuring queries target their designated schema without cross-schema data leakage.
+- Enforces strict least-privilege boundary: service roles cannot access foreign tables (e.g., `identity_svc_role` cannot query `user_consent` or `sources`).
+
+##### 2. Transaction Boundaries & Atomicity (`withTransaction`)
+Multi-entity mutations execute within atomic transactions (`BEGIN ... COMMIT` with automatic `ROLLBACK` on failure):
+- **Identity Service**: Account registration atomically creates the account, inserts hashed credentials, records an audit event, and registers the email verification token. Refresh token rotation atomically inserts the new token, marks the previous token rotated, and records the audit log.
+- **User Service**: Adding personal identifiers atomically encrypts the value, stores the HMAC fingerprint, records an audit entry, and registers the verification challenge. Granting statutory consent atomically verifies identifier ownership, checks notice version hash, inserts the consent record, and logs to the transactional outbox.
+- **Audit Service**: Enforces an append-only cryptographic ledger where each new entry computes `currentHash = SHA256(prevHash + timestamp + eventData)` forming an immutable cryptographic audit chain.
+- **Source Registry Service**: Source creation, capability transitions, and removal procedure registrations execute with atomic outbox event staging.
+
+##### 3. Autonomous Service Migrators
+Each service includes an autonomous migrator (`IdentityMigrator`, `UserConsentMigrator`, `AuditMigrator`, `SourceRegistryMigrator`) that executes on startup and tracks applied versions in their respective isolated schema migration table (`<schema>.schema_migrations`).
+
+##### 4. Production Fail-Fast Guardrail
+When running in `NODE_ENV === "production"`, all core services **strictly forbid** in-memory fallback. If the PostgreSQL pool cannot connect or ping fails, the service reports `DOWN` on its `/ready` probe and safely rejects traffic rather than silently falling back to ephemeral volatile storage.
 
 ---
 
@@ -459,6 +519,8 @@ Indexes are strictly designed to support primary query access patterns without r
 | `sources.source_health_records` | `idx_sources_health_time` | `(source_id, checked_at DESC)`| Time-series health status and SLA monitoring. |
 | `discovery.scans` | `idx_discovery_scans_user` | `(user_id, status)` | Consumer dashboard scan progress tracking. |
 | `discovery.source_checks` | `idx_source_checks_pending` | `(status, scan_id)` (Partial: `WHERE status IN ('QUEUED', 'RETRYING')`)| Worker dispatch queue polling. |
+| `discovery.worker_job_executions` | `idx_worker_job_executions_lease` | `(job_id, lease_expires_at)` (Partial: `WHERE status = 'PROCESSING'`) | Tracking active worker leases and recovering expired crashed worker leases. |
+| `discovery.worker_job_executions` | `idx_worker_job_executions_scan` | `(scan_id, status)` | Fast scan-level execution auditing and job status reconciliation. |
 | `cases.exposure_cases` | `idx_exposure_cases_user` | `(user_id, lifecycle_state)` | Consumer case management dashboard filtering. |
 | `cases.exposure_cases` | `idx_exposure_cases_lookup` | `(source_id, identifier_fingerprint)`| Deduplicating incoming candidate matches from workers. |
 | `cases.evidence_metadata` | `idx_evidence_case` | `(case_id)` | Fetching evidence snapshots for consumer review. |
@@ -698,6 +760,21 @@ flowchart TD
 6. **Observability & Liveness / Readiness Probes**:
    - Every service exposes `/health` (process liveness verifying event loop health) and `/ready` (dependency readiness verifying database schemas and message broker availability).
    - Failing critical components mark readiness as `DOWN` with HTTP 503, preventing traffic routing during cold starts or transient outages.
+7. **Lease-Based Transactional Outbox Dispatching**:
+   - Outbox pollers do not rely solely on transient SQL transaction row locks. They atomically claim pending rows by transitioning them to `status = 'PROCESSING'` while recording `claimed_by` (dispatcher pod ID) and `claim_expires_at = NOW() + leaseDuration`.
+   - If a dispatcher crashes after publishing or while in-flight, expired leases (`claim_expires_at < NOW()`) are automatically reclaimed by surviving dispatcher instances on the next polling cycle without administrative intervention.
+8. **Durable Worker Job Idempotency & State Machine**:
+   - Worker deduplication is persisted in `discovery.worker_job_executions` rather than ephemeral in-memory sets.
+   - States: `RECEIVED` → `PROCESSING` → `SUCCEEDED` / `RETRYABLE_FAILURE` / `TERMINAL_FAILURE`.
+   - Before executing an adapter, workers request a lease (`POST /v1/scans/:id/jobs/:jobId/claim`). If a prior attempt succeeded, it returns `ALREADY_COMPLETED`, prompting the worker to immediately acknowledge without re-executing. If an active lease is held by another worker, it returns `LOCKED_BY_ANOTHER_WORKER`, prompting the worker to requeue (`nack`).
+9. **Dead-Letter Delay Routing for AMQP Retries**:
+   - AMQP does not support delayed message requeuing natively (`nack(true)` causes instant redelivery without backoff).
+   - NIJAKAVACH implements true delayed retries via a dedicated dead-letter topology: failed retryable jobs are published to `nijakavach.jobs.retry` with message TTL equal to the calculated exponential backoff delay and an incremented attempt counter (`attempt + 1`).
+   - The retry queue dead-letters expired messages back to `nijakavach.jobs.direct` with routing key `discovery.source-check`, achieving accurate exponential backoff without broker-specific plugins.
+10. **Statutory Consent Withdrawal Cascading**:
+    - Under DPDP Act Section 6(4), user consent revocation (`nijakavach.user.consent.withdrawn`) immediately triggers an event subscriber and webhook in Discovery Service.
+    - All active scans (`QUEUED`, `RUNNING`) belonging to the user are immediately transitioned to `CANCELLED` with reason `USER_WITHDREW_CONSENT`.
+    - Ongoing or pending worker checks for those scans are suppressed and marked cancelled.
 
 ---
 
@@ -756,6 +833,9 @@ graph TD
 | **0005** | Evidence Storage & Presigned URLs | Adopted S3-compatible object storage with SHA-256 integrity verification. Mediate client evidence viewing through 15-minute presigned URLs to keep database lightweight. |
 | **0006** | Dual-Token Authentication with Refresh Token Rotation | Adopted 15-minute Bearer JWTs paired with 7-day cryptographically secure refresh tokens stored only as SHA-256 hashes. Automatic rotation invalidates previous tokens and revokes all active sessions upon replay detection. |
 | **0007** | Explicit Unbundled Consent & Case Authorisation Separation | Mandated unbundled purpose-specific consent under DPDP Act Section 6, separate from specific case-by-case removal authorisations under Section 12. Implemented pre-operation eligibility gates blocking unverified identifiers and missing consent. |
+| **0008** | Discovery Job Dispatch, Circuit Breaking & Scan Reconciliation | Connected Discovery Engine to Source Workers via durable RabbitMQ topology and Transactional Outbox with `FOR UPDATE SKIP LOCKED`. Implemented per-source 3-state circuit breaking, worker-level idempotency deduplication, live scan/consent verification, and terminal scan reconciliation computed strictly from child source checks. |
+| **0009** | Distributed Execution Hardening, Lease-Based Dispatch & Durable Worker Idempotency | Replaced ephemeral in-transaction row locking with persistent lease-based outbox claiming (`claimed_by`, `claim_expires_at`, `status = 'PROCESSING'`) to safely survive dispatcher crashes and multi-instance concurrency. Established durable cross-worker deduplication via `discovery.worker_job_executions` tracking execution state (`RECEIVED`, `PROCESSING`, `SUCCEEDED`, `RETRYABLE_FAILURE`, `TERMINAL_FAILURE`) with worker leases. Enforced true AMQP delayed retries with exponential backoff using a dedicated TTL retry queue dead-lettering back to the main jobs exchange, avoiding immediate requeue stampedes. Wired DPDP consent withdrawal cascade (`CONSENT_WITHDRAWN`) to immediately abort in-flight scans and cascade cancellation down to worker tasks. |
+| **0010** | Exposure Case Management, Evidence Integrity Preservation & Review Lifecycle Pipeline | Established strict separation between raw discovery match candidates and confirmed personal data exposures. Mandated that discovery findings enter `cases.exposure_cases` in `NEEDS_REVIEW` without automatic confirmation. Implemented point-in-time observation preservation (`cases.exposure_observations`), unique constraint idempotent deduplication on `(user_id, source_id, identifier_fingerprint)`, cryptographic SHA-256 evidence integrity verification, and explicit consumer review classification (`CONFIRMED`, `DISMISSED_AS_FALSE_POSITIVE`, `UNCERTAIN`) with immutable audit trails. |
 
 ---
 

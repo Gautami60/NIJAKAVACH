@@ -52,6 +52,10 @@ export const EventTypes = {
   SCAN_STARTED: "nijakavach.discovery.scan.started",
   SCAN_COMPLETED: "nijakavach.discovery.scan.completed",
   SCAN_FAILED: "nijakavach.discovery.scan.failed",
+  SCAN_CANCELLED: "nijakavach.discovery.scan.cancelled",
+  SCAN_REJECTED: "nijakavach.discovery.scan.rejected",
+  SOURCE_CHECK_DISPATCHED: "nijakavach.discovery.source_check.dispatched",
+  SOURCE_CHECK_COMPLETED: "nijakavach.discovery.source_check.completed",
 
   // Worker Discoveries
   CANDIDATE_FOUND: "nijakavach.worker.candidate.found",
@@ -107,6 +111,15 @@ export const ConsentGrantedPayloadSchema = z.object({
   grantedAt: z.string()
 });
 export type ConsentGrantedPayload = z.infer<typeof ConsentGrantedPayloadSchema>;
+
+export const ConsentWithdrawnPayloadSchema = z.object({
+  consentId: z.string().uuid(),
+  userId: z.string().uuid(),
+  purpose: z.nativeEnum(ConsentPurpose),
+  withdrawnAt: z.string(),
+  reason: z.string().optional()
+});
+export type ConsentWithdrawnPayload = z.infer<typeof ConsentWithdrawnPayloadSchema>;
 
 export const ScanRequestedPayloadSchema = z.object({
   scanId: z.string().uuid(),
@@ -356,6 +369,17 @@ export class InMemoryEventBus implements IEventPublisher {
     this.queues.get(queueName)!.push({ jobData, correlationId });
   }
 
+  async scheduleDelayedJob<T>(
+    queueName: string,
+    jobData: T,
+    correlationId: string,
+    delayMs: number
+  ): Promise<void> {
+    setTimeout(() => {
+      this.enqueueJob(queueName, jobData, correlationId);
+    }, delayMs);
+  }
+
   subscribe<T>(eventType: string, handler: (event: EventEnvelope<T>) => Promise<void>): () => void {
     if (!this.subscribers.has(eventType)) {
       this.subscribers.set(eventType, new Set());
@@ -430,4 +454,7 @@ export class OutboxDispatcher {
     }
   }
 }
+
+export * from "./rabbitmq";
+
 

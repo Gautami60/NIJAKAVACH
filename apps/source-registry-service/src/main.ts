@@ -140,25 +140,47 @@ export function createSourceRegistryServer(options?: SourceRegistryOptions): {
 
   // Initialize Repositories (PostgreSQL vs In-Memory Provider)
   let repos: RepositoryBundle;
+  const isProduction = process.env.NODE_ENV === "production";
+  const shouldTryPostgres = options?.usePostgres ?? (process.env.USE_POSTGRES === "true" || isProduction);
 
   if (options?.repositories) {
     repos = options.repositories;
-  } else if (options?.usePostgres) {
-    if (!dbPool) {
-      dbPool = createDatabasePool();
+  } else if (shouldTryPostgres) {
+    try {
+      if (!dbPool) {
+        dbPool = createDatabasePool();
+      }
+      migrator = new SourceRegistryMigrator(dbPool);
+      repos = {
+        sources: new PostgresSourceRepository(dbPool),
+        capabilities: new PostgresSourceCapabilityRepository(dbPool),
+        evidence: new PostgresSourceEvidenceRepository(dbPool),
+        integrations: new PostgresSourceIntegrationRepository(dbPool),
+        policies: new PostgresSourcePolicyRepository(dbPool),
+        removalProcedures: new PostgresSourceRemovalProcedureRepository(dbPool),
+        health: new PostgresSourceHealthRepository(dbPool),
+        outbox: new PostgresOutboxRepository(dbPool),
+        audit: new PostgresAuditRepository(dbPool)
+      };
+    } catch (err: any) {
+      if (isProduction) {
+        logger.error("FATAL: Failed to initialize PostgreSQL pool for source-registry-service in production", { error: err.message });
+        throw err;
+      }
+      logger.warn("PostgreSQL unavailable; falling back to in-memory repositories in non-production", { error: err.message });
+      const { sources: initialSources, capabilities: initialCaps } = getInitialSeedData();
+      repos = {
+        sources: new MemorySourceRepository(initialSources),
+        capabilities: new MemorySourceCapabilityRepository(initialCaps),
+        evidence: new MemorySourceEvidenceRepository(),
+        integrations: new MemorySourceIntegrationRepository(),
+        policies: new MemorySourcePolicyRepository(),
+        removalProcedures: new MemorySourceRemovalProcedureRepository(),
+        health: new MemorySourceHealthRepository(),
+        outbox: new MemoryOutboxRepository(),
+        audit: new MemoryAuditRepository()
+      };
     }
-    migrator = new SourceRegistryMigrator(dbPool);
-    repos = {
-      sources: new PostgresSourceRepository(dbPool),
-      capabilities: new PostgresSourceCapabilityRepository(dbPool),
-      evidence: new PostgresSourceEvidenceRepository(dbPool),
-      integrations: new PostgresSourceIntegrationRepository(dbPool),
-      policies: new PostgresSourcePolicyRepository(dbPool),
-      removalProcedures: new PostgresSourceRemovalProcedureRepository(dbPool),
-      health: new PostgresSourceHealthRepository(dbPool),
-      outbox: new PostgresOutboxRepository(dbPool),
-      audit: new PostgresAuditRepository(dbPool)
-    };
   } else {
     // Default in-memory repositories initialized with research candidates
     const { sources: initialSources, capabilities: initialCaps } = getInitialSeedData();
@@ -188,8 +210,10 @@ export function createSourceRegistryServer(options?: SourceRegistryOptions): {
     });
   } else {
     healthChecker.registerComponentCheck("sources_storage", async () => ({
-      status: "UP",
-      message: "In-memory repository active (testing / offline mode)"
+      status: isProduction ? "DOWN" : "UP",
+      message: isProduction
+        ? "Production database unconfigured"
+        : "In-memory repository active (testing / offline mode)"
     }));
   }
 

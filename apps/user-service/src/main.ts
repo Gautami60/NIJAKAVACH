@@ -1,5 +1,6 @@
 import * as http from "node:http";
 import * as crypto from "node:crypto";
+import { Pool } from "pg";
 import { validateEnv, BaseEnvSchema } from "@nijakavach/config";
 import { createLogger } from "@nijakavach/logger";
 import { HealthChecker, generateCorrelationId } from "@nijakavach/observability";
@@ -34,78 +35,64 @@ import {
 } from "@nijakavach/shared-types";
 import { InMemoryEventBus, EventTypes } from "@nijakavach/event-contracts";
 
-export interface UserProfileRecord {
-  id: string;
-  accountId: string;
-  fullName: string;
-  locale: string;
-  timezone: string;
-  createdAt: string;
-  updatedAt: string;
-}
+import {
+  UserProfileRecord,
+  PersonalIdentifierRecord,
+  ConsentRecord,
+  AuthorisationRecord,
+  DataDeletionRequestRecord,
+  OutboxRecord,
+  UserRepositoryBundle
+} from "./repositories/interfaces";
+import {
+  PostgresUserProfileRepository,
+  PostgresPersonalIdentifierRepository,
+  PostgresConsentRecordRepository,
+  PostgresAuthorisationRecordRepository,
+  PostgresDataDeletionRequestRepository,
+  PostgresOutboxRepository
+} from "./repositories/postgres-repositories";
+import {
+  MemoryUserProfileRepository,
+  MemoryPersonalIdentifierRepository,
+  MemoryConsentRecordRepository,
+  MemoryAuthorisationRecordRepository,
+  MemoryDataDeletionRequestRepository,
+  MemoryOutboxRepository
+} from "./repositories/memory-repositories";
+import {
+  createDatabasePool,
+  checkDatabaseHealth,
+  withTransaction,
+  closeDatabasePool
+} from "./db/pool";
+import { UserConsentMigrator } from "./db/migrator";
 
-export interface PersonalIdentifierRecord {
-  id: string;
-  userProfileId: string;
-  type: IdentifierType;
-  encryptedValue: string;
-  keyVersion: string;
-  hmacFingerprint: string;
-  maskedDisplay: string;
-  verificationStatus: IdentifierVerificationStatus;
-  verificationCode?: string;
-  verifiedAt?: string;
-  createdAt: string;
-  updatedAt: string;
-}
-
-export interface ConsentRecord {
-  id: string;
-  userProfileId: string;
-  purposeCode: ConsentPurpose;
-  statutoryBasis: StatutoryBasis;
-  noticeVersion: string;
-  noticeHashSha256: string;
-  ipAddress: string;
-  status: ConsentStatus;
-  grantedAt: string;
-  withdrawnAt?: string;
-  withdrawalReason?: string;
-}
-
-export interface AuthorisationRecord {
-  id: string;
-  userProfileId: string;
-  caseId: string;
-  sourceId: string;
-  statutoryBasis: StatutoryBasis;
-  authorisationStatement: string;
-  signatureProof: string;
-  status: AuthorisationStatus;
-  authorisedAt: string;
-  revokedAt?: string;
-  revocationReason?: string;
-}
-
-export interface DataDeletionRequestRecord {
-  id: string;
-  userProfileId: string;
-  statutoryBasis: StatutoryBasis;
-  status: DeletionRequestStatus;
-  reason?: string;
-  requestedAt: string;
-  processedAt?: string;
-}
+export {
+  UserProfileRecord,
+  PersonalIdentifierRecord,
+  ConsentRecord,
+  AuthorisationRecord,
+  DataDeletionRequestRecord,
+  OutboxRecord,
+  UserRepositoryBundle
+};
 
 export interface UserServiceOptions {
   port?: number;
   internalApiKey?: string;
   eventBus?: InMemoryEventBus;
+  dbPool?: Pool;
+  usePostgres?: boolean;
+  repositories?: UserRepositoryBundle;
 }
 
 export function createUserServiceServer(options?: UserServiceOptions): {
   server: http.Server;
   healthChecker: HealthChecker;
+  dbPool?: Pool;
+  repos: UserRepositoryBundle;
+  migrator?: UserConsentMigrator;
   profiles: Map<string, UserProfileRecord>; // key: accountId
   identifiers: Map<string, PersonalIdentifierRecord[]>; // key: userProfileId
   consents: Map<string, ConsentRecord[]>; // key: userProfileId
@@ -117,6 +104,7 @@ export function createUserServiceServer(options?: UserServiceOptions): {
     identifierId: string;
     requiredPurpose: ConsentPurpose;
   }) => { eligible: boolean; reason?: string };
+  close: () => Promise<void>;
 } {
   const env = validateEnv(BaseEnvSchema);
   const internalApiKey = options?.internalApiKey || env.INTERNAL_SERVICE_API_KEY;
@@ -124,51 +112,116 @@ export function createUserServiceServer(options?: UserServiceOptions): {
   const healthChecker = new HealthChecker("user-service");
   const eventBus = options?.eventBus || new InMemoryEventBus();
 
-  // In-Memory Repositories representing 'user_consent' schema
-  const profilesByAccountId = new Map<string, UserProfileRecord>();
-  const identifiersByProfileId = new Map<string, PersonalIdentifierRecord[]>();
-  const consentsByProfileId = new Map<string, ConsentRecord[]>();
-  const authorisationsByProfileId = new Map<string, AuthorisationRecord[]>();
-  const deletionRequestsByProfileId = new Map<string, DataDeletionRequestRecord[]>();
+  let dbPool: Pool | undefined = options?.dbPool;
+  let migrator: UserConsentMigrator | undefined;
+  let repos: UserRepositoryBundle;
 
-  healthChecker.registerComponentCheck("user_consent_db_schema", async () => ({
-    status: "UP",
-    message: "Schema 'user_consent' reachable"
-  }));
+  const memoryProfileRepo = new MemoryUserProfileRepository();
+  const memoryIdentifierRepo = new MemoryPersonalIdentifierRepository();
+  const memoryConsentRepo = new MemoryConsentRecordRepository();
+  const memoryAuthRepo = new MemoryAuthorisationRecordRepository();
+  const memoryDeletionRepo = new MemoryDataDeletionRequestRepository();
+  const memoryOutboxRepo = new MemoryOutboxRepository();
+
+  const isProduction = process.env.NODE_ENV === "production";
+  const shouldTryPostgres = options?.usePostgres ?? (process.env.USE_POSTGRES === "true" || isProduction);
+
+  if (options?.repositories) {
+    repos = options.repositories;
+  } else if (shouldTryPostgres) {
+    try {
+      if (!dbPool) {
+        dbPool = createDatabasePool();
+      }
+      migrator = new UserConsentMigrator(dbPool);
+      repos = {
+        profiles: new PostgresUserProfileRepository(dbPool),
+        identifiers: new PostgresPersonalIdentifierRepository(dbPool),
+        consents: new PostgresConsentRecordRepository(dbPool),
+        authorisations: new PostgresAuthorisationRecordRepository(dbPool),
+        deletionRequests: new PostgresDataDeletionRequestRepository(dbPool),
+        outbox: new PostgresOutboxRepository(dbPool)
+      };
+    } catch (err: any) {
+      if (isProduction) {
+        logger.error("FATAL: Failed to initialize PostgreSQL pool for user-service in production", { error: err.message });
+        throw err;
+      }
+      logger.warn("PostgreSQL unavailable; falling back to in-memory repositories in non-production", { error: err.message });
+      repos = {
+        profiles: memoryProfileRepo,
+        identifiers: memoryIdentifierRepo,
+        consents: memoryConsentRepo,
+        authorisations: memoryAuthRepo,
+        deletionRequests: memoryDeletionRepo,
+        outbox: memoryOutboxRepo
+      };
+    }
+  } else {
+    repos = {
+      profiles: memoryProfileRepo,
+      identifiers: memoryIdentifierRepo,
+      consents: memoryConsentRepo,
+      authorisations: memoryAuthRepo,
+      deletionRequests: memoryDeletionRepo,
+      outbox: memoryOutboxRepo
+    };
+  }
+
+  // Register Health Component Checks
+  if (dbPool) {
+    healthChecker.registerComponentCheck("user_consent_database_pool", async () => {
+      const health = await checkDatabaseHealth(dbPool!);
+      return {
+        status: health.isHealthy ? "UP" : "DOWN",
+        message: health.isHealthy
+          ? `PostgreSQL user_consent pool connected (${health.latencyMs}ms)`
+          : `PostgreSQL connection error: ${health.error}`
+      };
+    });
+  } else {
+    healthChecker.registerComponentCheck("user_consent_db_schema", async () => ({
+      status: isProduction ? "DOWN" : "UP",
+      message: isProduction
+        ? "Production database unconfigured"
+        : "Schema 'user_consent' active in memory (development mode)"
+    }));
+  }
 
   // Helper: Get or create user profile for authenticated account
-  function getOrCreateProfile(accountId: string): UserProfileRecord {
-    let profile = profilesByAccountId.get(accountId);
+  async function getOrCreateProfile(accountId: string): Promise<UserProfileRecord> {
+    let profile = await repos.profiles.findByAccountId(accountId);
     if (!profile) {
-      const now = new Date().toISOString();
-      profile = {
+      profile = await repos.profiles.create({
         id: crypto.randomUUID(),
         accountId,
         fullName: "Consumer User",
         locale: "en-IN",
-        timezone: "Asia/Kolkata",
-        createdAt: now,
-        updatedAt: now
-      };
-      profilesByAccountId.set(accountId, profile);
+        timezone: "Asia/Kolkata"
+      });
     }
     return profile;
   }
 
-  // Pre-Operation Eligibility Check for Future Discovery / Removal Engines
+  // Pre-Operation Eligibility Check for Discovery / Removal Engines
   function verifyOperationEligibility(params: {
     userId: string;
     identifierId: string;
     requiredPurpose: ConsentPurpose;
   }): { eligible: boolean; reason?: string } {
-    const profile = profilesByAccountId.get(params.userId);
+    let profile: UserProfileRecord | undefined;
+    for (const p of memoryProfileRepo.profiles.values()) {
+      if (p.accountId === params.userId || p.id === params.userId) {
+        profile = p;
+        break;
+      }
+    }
     if (!profile) {
       return { eligible: false, reason: "User profile not found." };
     }
 
-    const userIdentifiers = identifiersByProfileId.get(profile.id) || [];
-    const identifier = userIdentifiers.find(i => i.id === params.identifierId);
-    if (!identifier) {
+    const identifier = memoryIdentifierRepo.identifiers.get(params.identifierId);
+    if (!identifier || identifier.userProfileId !== profile.id) {
       return { eligible: false, reason: "Personal identifier does not belong to user account." };
     }
 
@@ -179,9 +232,8 @@ export function createUserServiceServer(options?: UserServiceOptions): {
       };
     }
 
-    const userConsents = consentsByProfileId.get(profile.id) || [];
-    const activeConsent = userConsents.find(
-      c => c.purposeCode === params.requiredPurpose && c.status === ConsentStatus.ACTIVE
+    const activeConsent = Array.from(memoryConsentRepo.consents.values()).find(
+      c => c.userProfileId === profile!.id && c.purposeCode === params.requiredPurpose && c.status === ConsentStatus.ACTIVE
     );
 
     if (!activeConsent) {
@@ -236,7 +288,7 @@ export function createUserServiceServer(options?: UserServiceOptions): {
       return;
     }
 
-    const profile = getOrCreateProfile(userId);
+    const profile = await getOrCreateProfile(userId);
 
     const parseBody = async (): Promise<unknown> => {
       return new Promise((resolve, reject) => {
@@ -275,25 +327,26 @@ export function createUserServiceServer(options?: UserServiceOptions): {
         const raw = await parseBody();
         const body = UpdateProfileRequestSchema.parse(raw);
 
-        if (body.fullName !== undefined) profile.fullName = body.fullName;
-        if (body.locale !== undefined) profile.locale = body.locale;
-        if (body.timezone !== undefined) profile.timezone = body.timezone;
-        profile.updatedAt = new Date().toISOString();
+        const updated = await repos.profiles.update(profile.id, {
+          fullName: body.fullName,
+          locale: body.locale,
+          timezone: body.timezone
+        });
 
         await eventBus.publish(
           EventTypes.USER_PROFILE_UPDATED,
-          { userId: profile.accountId, profileId: profile.id, updatedAt: profile.updatedAt },
+          { userId: updated.accountId, profileId: updated.id, updatedAt: updated.updatedAt },
           correlationId,
           "urn:nijakavach:service:user"
         );
 
         sendJson(200, createSuccessResponse({
-          id: profile.id,
-          accountId: profile.accountId,
-          fullName: profile.fullName,
-          locale: profile.locale,
-          timezone: profile.timezone,
-          updatedAt: profile.updatedAt
+          id: updated.id,
+          accountId: updated.accountId,
+          fullName: updated.fullName,
+          locale: updated.locale,
+          timezone: updated.timezone,
+          updatedAt: updated.updatedAt
         }, correlationId));
         return;
       } catch (err: any) {
@@ -325,18 +378,16 @@ export function createUserServiceServer(options?: UserServiceOptions): {
         const hmacFingerprint = generateHmacFingerprint(normalizedValue, env.HMAC_PEPPER_SECRET);
         const encrypted = encryptAes256Gcm(normalizedValue, env.AES_256_GCM_ENCRYPTION_KEY);
 
-        const currentList = identifiersByProfileId.get(profile.id) || [];
-
         // Invariant: Prevent duplicate identifier registration within the same account
-        const exists = currentList.some(i => i.hmacFingerprint === hmacFingerprint);
-        if (exists) {
+        const existing = await repos.identifiers.findByFingerprint(profile.id, hmacFingerprint);
+        if (existing) {
           sendError(409, "IDENTIFIER_ALREADY_REGISTERED", "This personal identifier is already registered to your account.");
           return;
         }
 
         const id = crypto.randomUUID();
         const now = new Date().toISOString();
-        const record: PersonalIdentifierRecord = {
+        const record = {
           id,
           userProfileId: profile.id,
           type: body.type,
@@ -345,13 +396,38 @@ export function createUserServiceServer(options?: UserServiceOptions): {
           hmacFingerprint,
           maskedDisplay: masked,
           verificationStatus: IdentifierVerificationStatus.PENDING_VERIFICATION,
-          verificationCode: "123456", // Default OTP in development/test environment
-          createdAt: now,
-          updatedAt: now
+          verificationCode: "123456" // Default OTP in development/test environment
         };
 
-        currentList.push(record);
-        identifiersByProfileId.set(profile.id, currentList);
+        const outboxRecord = {
+          id: crypto.randomUUID(),
+          aggregateType: "PersonalIdentifier",
+          aggregateId: id,
+          eventType: EventTypes.PERSONAL_IDENTIFIER_ADDED,
+          eventVersion: "1.0.0",
+          payload: {
+            userId,
+            identifierId: id,
+            type: body.type,
+            hmacFingerprint,
+            verificationStatus: record.verificationStatus
+          },
+          metadata: { correlationId, timestamp: now },
+          status: "PENDING" as const,
+          retryCount: 0
+        };
+
+        let created: PersonalIdentifierRecord;
+        if (dbPool) {
+          created = await withTransaction(dbPool, async (client) => {
+            const res = await repos.identifiers.create(record, client);
+            await repos.outbox.create(outboxRecord, client);
+            return res;
+          });
+        } else {
+          created = await repos.identifiers.create(record);
+          await repos.outbox.create(outboxRecord);
+        }
 
         logger.info("Personal identifier added (encrypted & fingerprinted)", {
           correlationId,
@@ -375,12 +451,12 @@ export function createUserServiceServer(options?: UserServiceOptions): {
         );
 
         sendJson(201, createSuccessResponse({
-          id: record.id,
-          type: record.type,
-          maskedDisplay: record.maskedDisplay,
-          hmacFingerprint: record.hmacFingerprint,
-          verificationStatus: record.verificationStatus,
-          createdAt: record.createdAt
+          id: created.id,
+          type: created.type,
+          maskedDisplay: created.maskedDisplay,
+          hmacFingerprint: created.hmacFingerprint,
+          verificationStatus: created.verificationStatus,
+          createdAt: created.createdAt
         }, correlationId));
         return;
       } catch (err: any) {
@@ -390,7 +466,7 @@ export function createUserServiceServer(options?: UserServiceOptions): {
     }
 
     if (req.method === "GET" && (url.pathname === "/v1/users/me/identifiers" || url.pathname === "/v1/users/identifiers")) {
-      const currentList = identifiersByProfileId.get(profile.id) || [];
+      const currentList = await repos.identifiers.findByProfileId(profile.id);
       sendJson(200, createSuccessResponse(
         currentList.map(item => ({
           id: item.id,
@@ -411,12 +487,10 @@ export function createUserServiceServer(options?: UserServiceOptions): {
       try {
         const segments = url.pathname.split("/");
         const verifyIndex = segments.indexOf("verify");
-        const identifierId = segments[verifyIndex - 1];
+        const identifierId = segments[verifyIndex - 1] || "";
 
-        const currentList = identifiersByProfileId.get(profile.id) || [];
-        const item = currentList.find(i => i.id === identifierId);
-
-        if (!item) {
+        const item = await repos.identifiers.findById(identifierId);
+        if (!item || item.userProfileId !== profile.id) {
           sendError(404, "IDENTIFIER_NOT_FOUND", "Personal identifier not found or does not belong to you.");
           return;
         }
@@ -431,9 +505,24 @@ export function createUserServiceServer(options?: UserServiceOptions): {
         }
 
         const now = new Date().toISOString();
-        item.verificationStatus = IdentifierVerificationStatus.VERIFIED;
-        item.verifiedAt = now;
-        item.updatedAt = now;
+        if (dbPool) {
+          await withTransaction(dbPool, async (client) => {
+            await repos.identifiers.verify(item.id, now, client);
+            await repos.outbox.create({
+              id: crypto.randomUUID(),
+              aggregateType: "PersonalIdentifier",
+              aggregateId: item.id,
+              eventType: EventTypes.PERSONAL_IDENTIFIER_VERIFIED,
+              eventVersion: "1.0.0",
+              payload: { userId, identifierId: item.id, type: item.type, verifiedAt: now },
+              metadata: { correlationId, timestamp: now },
+              status: "PENDING",
+              retryCount: 0
+            }, client);
+          });
+        } else {
+          await repos.identifiers.verify(item.id, now);
+        }
 
         await eventBus.publish(
           EventTypes.PERSONAL_IDENTIFIER_VERIFIED,
@@ -452,8 +541,8 @@ export function createUserServiceServer(options?: UserServiceOptions): {
         sendJson(200, createSuccessResponse({
           id: item.id,
           maskedDisplay: item.maskedDisplay,
-          verificationStatus: item.verificationStatus,
-          verifiedAt: item.verifiedAt
+          verificationStatus: IdentifierVerificationStatus.VERIFIED,
+          verifiedAt: now
         }, correlationId));
         return;
       } catch (err: any) {
@@ -462,34 +551,44 @@ export function createUserServiceServer(options?: UserServiceOptions): {
       }
     }
 
-    // Remove Identifier: DELETE /v1/users/me/identifiers/:id
+    // Remove Identifier: DELETE /v1/users/me/identifiers/:id or DELETE /v1/users/identifiers/:id
     if (req.method === "DELETE" && url.pathname.includes("/identifiers/")) {
       const segments = url.pathname.split("/");
-      const identifierId = segments[segments.length - 1];
+      const identifierId = segments[segments.length - 1] || "";
 
-      const currentList = identifiersByProfileId.get(profile.id) || [];
-      const index = currentList.findIndex(i => i.id === identifierId);
+      const currentList = await repos.identifiers.findByProfileId(profile.id);
+      const item = currentList.find(i => i.id === identifierId);
 
-      if (index === -1) {
+      if (!item) {
         sendError(404, "IDENTIFIER_NOT_FOUND", "Personal identifier not found or does not belong to you.");
         return;
       }
 
-      const [removed] = currentList.splice(index, 1);
-      identifiersByProfileId.set(profile.id, currentList);
-
-      if (removed) {
-        await eventBus.publish(
-          EventTypes.PERSONAL_IDENTIFIER_REMOVED,
-          {
-            userId,
-            identifierId: removed.id,
-            hmacFingerprint: removed.hmacFingerprint
-          },
-          correlationId,
-          "urn:nijakavach:service:user"
-        );
+      if (dbPool) {
+        await withTransaction(dbPool, async (client) => {
+          await repos.identifiers.delete(item.id, client);
+          await repos.outbox.create({
+            id: crypto.randomUUID(),
+            aggregateType: "PersonalIdentifier",
+            aggregateId: item.id,
+            eventType: EventTypes.PERSONAL_IDENTIFIER_REMOVED,
+            eventVersion: "1.0.0",
+            payload: { userId, identifierId: item.id, hmacFingerprint: item.hmacFingerprint },
+            metadata: { correlationId, timestamp: new Date().toISOString() },
+            status: "PENDING",
+            retryCount: 0
+          }, client);
+        });
+      } else {
+        await repos.identifiers.delete(item.id);
       }
+
+      await eventBus.publish(
+        EventTypes.PERSONAL_IDENTIFIER_REMOVED,
+        { userId, identifierId: item.id, hmacFingerprint: item.hmacFingerprint },
+        correlationId,
+        "urn:nijakavach:service:user"
+      );
 
       logger.info("Personal identifier removed", { correlationId, userId, identifierId });
 
@@ -515,7 +614,7 @@ export function createUserServiceServer(options?: UserServiceOptions): {
         const now = new Date().toISOString();
         const clientIp = (req.headers["x-forwarded-for"] as string) || req.socket.remoteAddress || "127.0.0.1";
 
-        const record: ConsentRecord = {
+        const record = {
           id,
           userProfileId: profile.id,
           purposeCode: body.purpose,
@@ -523,13 +622,39 @@ export function createUserServiceServer(options?: UserServiceOptions): {
           noticeVersion: body.noticeVersion,
           noticeHashSha256,
           ipAddress: clientIp,
-          status: ConsentStatus.ACTIVE,
-          grantedAt: now
+          status: ConsentStatus.ACTIVE
         };
 
-        const currentConsents = consentsByProfileId.get(profile.id) || [];
-        currentConsents.push(record);
-        consentsByProfileId.set(profile.id, currentConsents);
+        const outboxRecord = {
+          id: crypto.randomUUID(),
+          aggregateType: "ConsentRecord",
+          aggregateId: id,
+          eventType: EventTypes.CONSENT_GRANTED,
+          eventVersion: "1.0.0",
+          payload: {
+            consentId: id,
+            userId,
+            purpose: body.purpose,
+            statutoryBasis: body.statutoryBasis,
+            noticeVersion: body.noticeVersion,
+            grantedAt: now
+          },
+          metadata: { correlationId, timestamp: now },
+          status: "PENDING" as const,
+          retryCount: 0
+        };
+
+        let created: ConsentRecord;
+        if (dbPool) {
+          created = await withTransaction(dbPool, async (client) => {
+            const c = await repos.consents.create(record, client);
+            await repos.outbox.create(outboxRecord, client);
+            return c;
+          });
+        } else {
+          created = await repos.consents.create(record);
+          await repos.outbox.create(outboxRecord);
+        }
 
         logger.info("DPDP explicit statutory consent granted", {
           correlationId,
@@ -552,7 +677,7 @@ export function createUserServiceServer(options?: UserServiceOptions): {
           "urn:nijakavach:service:user"
         );
 
-        sendJson(201, createSuccessResponse(record, correlationId));
+        sendJson(201, createSuccessResponse(created, correlationId));
         return;
       } catch (err: any) {
         sendError(400, "VALIDATION_ERROR", err.message || "Invalid consent payload");
@@ -561,7 +686,7 @@ export function createUserServiceServer(options?: UserServiceOptions): {
     }
 
     if (req.method === "GET" && (url.pathname === "/v1/users/consent" || url.pathname === "/v1/consents" || url.pathname === "/v1/consents/me")) {
-      const userConsents = consentsByProfileId.get(profile.id) || [];
+      const userConsents = await repos.consents.findByProfileId(profile.id);
       sendJson(200, createSuccessResponse(userConsents, correlationId));
       return;
     }
@@ -573,7 +698,7 @@ export function createUserServiceServer(options?: UserServiceOptions): {
         const withdrawIndex = segments.indexOf("withdraw");
         const consentId = segments[withdrawIndex - 1];
 
-        const userConsents = consentsByProfileId.get(profile.id) || [];
+        const userConsents = await repos.consents.findByProfileId(profile.id);
         const record = userConsents.find(c => c.id === consentId);
 
         if (!record) {
@@ -590,9 +715,32 @@ export function createUserServiceServer(options?: UserServiceOptions): {
         const body = WithdrawConsentRequestSchema.parse(raw);
 
         const now = new Date().toISOString();
-        record.status = ConsentStatus.WITHDRAWN;
-        record.withdrawnAt = now;
-        record.withdrawalReason = body.withdrawalReason || "Consumer initiated revocation";
+        const reason = body.withdrawalReason || "Consumer initiated revocation";
+
+        if (dbPool) {
+          await withTransaction(dbPool, async (client) => {
+            await repos.consents.withdraw(record.id, reason, now, client);
+            await repos.outbox.create({
+              id: crypto.randomUUID(),
+              aggregateType: "ConsentRecord",
+              aggregateId: record.id,
+              eventType: EventTypes.CONSENT_WITHDRAWN,
+              eventVersion: "1.0.0",
+              payload: {
+                consentId: record.id,
+                userId,
+                purpose: record.purposeCode,
+                withdrawnAt: now,
+                reason
+              },
+              metadata: { correlationId, timestamp: now },
+              status: "PENDING",
+              retryCount: 0
+            }, client);
+          });
+        } else {
+          await repos.consents.withdraw(record.id, reason, now);
+        }
 
         logger.info("DPDP consent withdrawn", { correlationId, userId, consentId: record.id, purpose: record.purposeCode });
 
@@ -603,11 +751,15 @@ export function createUserServiceServer(options?: UserServiceOptions): {
             userId,
             purpose: record.purposeCode,
             withdrawnAt: now,
-            reason: record.withdrawalReason
+            reason
           },
           correlationId,
           "urn:nijakavach:service:user"
         );
+
+        record.status = ConsentStatus.WITHDRAWN;
+        record.withdrawnAt = now;
+        record.withdrawalReason = reason;
 
         sendJson(200, createSuccessResponse({
           message: "Consent withdrawn successfully. Future automated processing for this purpose has ceased.",
@@ -637,7 +789,7 @@ export function createUserServiceServer(options?: UserServiceOptions): {
           .update(`${userId}:${body.caseId}:${body.sourceId}:${now}`)
           .digest("hex");
 
-        const record: AuthorisationRecord = {
+        const record = {
           id,
           userProfileId: profile.id,
           caseId: body.caseId,
@@ -645,13 +797,39 @@ export function createUserServiceServer(options?: UserServiceOptions): {
           statutoryBasis: body.statutoryBasis,
           authorisationStatement: body.authorisationStatement,
           signatureProof,
-          status: AuthorisationStatus.ACTIVE,
-          authorisedAt: now
+          status: AuthorisationStatus.ACTIVE
         };
 
-        const currentAuths = authorisationsByProfileId.get(profile.id) || [];
-        currentAuths.push(record);
-        authorisationsByProfileId.set(profile.id, currentAuths);
+        const outboxRecord = {
+          id: crypto.randomUUID(),
+          aggregateType: "AuthorisationRecord",
+          aggregateId: id,
+          eventType: EventTypes.ACTION_AUTHORISED,
+          eventVersion: "1.0.0",
+          payload: {
+            authorisationId: id,
+            userId,
+            caseId: body.caseId,
+            sourceId: body.sourceId,
+            statutoryBasis: body.statutoryBasis,
+            authorisedAt: now
+          },
+          metadata: { correlationId, timestamp: now },
+          status: "PENDING" as const,
+          retryCount: 0
+        };
+
+        let created: AuthorisationRecord;
+        if (dbPool) {
+          created = await withTransaction(dbPool, async (client) => {
+            const a = await repos.authorisations.create(record, client);
+            await repos.outbox.create(outboxRecord, client);
+            return a;
+          });
+        } else {
+          created = await repos.authorisations.create(record);
+          await repos.outbox.create(outboxRecord);
+        }
 
         logger.info("Statutory removal action authorised by user", {
           correlationId,
@@ -674,7 +852,7 @@ export function createUserServiceServer(options?: UserServiceOptions): {
           "urn:nijakavach:service:user"
         );
 
-        sendJson(201, createSuccessResponse(record, correlationId));
+        sendJson(201, createSuccessResponse(created, correlationId));
         return;
       } catch (err: any) {
         sendError(400, "VALIDATION_ERROR", err.message || "Invalid authorisation payload");
@@ -683,7 +861,7 @@ export function createUserServiceServer(options?: UserServiceOptions): {
     }
 
     if (req.method === "GET" && (url.pathname === "/v1/users/authorisations" || url.pathname === "/v1/authorisations" || url.pathname === "/v1/authorisations/me")) {
-      const userAuths = authorisationsByProfileId.get(profile.id) || [];
+      const userAuths = await repos.authorisations.findByProfileId(profile.id);
       sendJson(200, createSuccessResponse(userAuths, correlationId));
       return;
     }
@@ -693,12 +871,10 @@ export function createUserServiceServer(options?: UserServiceOptions): {
       try {
         const segments = url.pathname.split("/");
         const revokeIndex = segments.indexOf("revoke");
-        const authId = segments[revokeIndex - 1];
+        const authId = segments[revokeIndex - 1] || "";
 
-        const userAuths = authorisationsByProfileId.get(profile.id) || [];
-        const record = userAuths.find(a => a.id === authId);
-
-        if (!record) {
+        const record = await repos.authorisations.findById(authId);
+        if (!record || record.userProfileId !== profile.id) {
           sendError(404, "AUTHORISATION_NOT_FOUND", "Authorisation record not found or does not belong to you.");
           return;
         }
@@ -707,9 +883,31 @@ export function createUserServiceServer(options?: UserServiceOptions): {
         const body = RevokeAuthorisationRequestSchema.parse(raw);
 
         const now = new Date().toISOString();
-        record.status = AuthorisationStatus.REVOKED;
-        record.revokedAt = now;
-        record.revocationReason = body.reason || "Revoked by user";
+        const reason = body.reason || "Revoked by user";
+
+        if (dbPool) {
+          await withTransaction(dbPool, async (client) => {
+            await repos.authorisations.revoke(record.id, reason, now, client);
+            await repos.outbox.create({
+              id: crypto.randomUUID(),
+              aggregateType: "AuthorisationRecord",
+              aggregateId: record.id,
+              eventType: EventTypes.AUTHORISATION_REVOKED,
+              eventVersion: "1.0.0",
+              payload: {
+                authorisationId: record.id,
+                userId,
+                caseId: record.caseId,
+                revokedAt: now
+              },
+              metadata: { correlationId, timestamp: now },
+              status: "PENDING",
+              retryCount: 0
+            }, client);
+          });
+        } else {
+          await repos.authorisations.revoke(record.id, reason, now);
+        }
 
         await eventBus.publish(
           EventTypes.AUTHORISATION_REVOKED,
@@ -722,6 +920,10 @@ export function createUserServiceServer(options?: UserServiceOptions): {
           correlationId,
           "urn:nijakavach:service:user"
         );
+
+        record.status = AuthorisationStatus.REVOKED;
+        record.revokedAt = now;
+        record.revocationReason = reason;
 
         sendJson(200, createSuccessResponse({
           message: "Authorisation revoked successfully.",
@@ -745,18 +947,41 @@ export function createUserServiceServer(options?: UserServiceOptions): {
         const now = new Date().toISOString();
         const id = crypto.randomUUID();
 
-        const record: DataDeletionRequestRecord = {
+        const record = {
           id,
           userProfileId: profile.id,
           statutoryBasis: StatutoryBasis.DPDP_ACT_2023_SECTION_12_ERASURE,
           status: DeletionRequestStatus.RECEIVED,
-          reason: body.reason,
-          requestedAt: now
+          reason: body.reason
         };
 
-        const currentRequests = deletionRequestsByProfileId.get(profile.id) || [];
-        currentRequests.push(record);
-        deletionRequestsByProfileId.set(profile.id, currentRequests);
+        const outboxRecord = {
+          id: crypto.randomUUID(),
+          aggregateType: "DataDeletionRequest",
+          aggregateId: id,
+          eventType: EventTypes.ACCOUNT_DELETION_REQUESTED,
+          eventVersion: "1.0.0",
+          payload: {
+            deletionRequestId: id,
+            userId,
+            requestedAt: now
+          },
+          metadata: { correlationId, timestamp: now },
+          status: "PENDING" as const,
+          retryCount: 0
+        };
+
+        let created: DataDeletionRequestRecord;
+        if (dbPool) {
+          created = await withTransaction(dbPool, async (client) => {
+            const reqRecord = await repos.deletionRequests.create(record, client);
+            await repos.outbox.create(outboxRecord, client);
+            return reqRecord;
+          });
+        } else {
+          created = await repos.deletionRequests.create(record);
+          await repos.outbox.create(outboxRecord);
+        }
 
         logger.info("Account deletion request received under DPDP Section 12", {
           correlationId,
@@ -777,7 +1002,7 @@ export function createUserServiceServer(options?: UserServiceOptions): {
 
         sendJson(202, createSuccessResponse({
           message: "Account deletion request received and queued for statutory processing. Non-audit records will be scheduled for erasure.",
-          deletionRequest: record
+          deletionRequest: created
         }, correlationId));
         return;
       } catch (err: any) {
@@ -787,7 +1012,7 @@ export function createUserServiceServer(options?: UserServiceOptions): {
     }
 
     if (req.method === "GET" && (url.pathname === "/v1/users/me/deletion-requests" || url.pathname === "/v1/users/deletion-requests")) {
-      const currentRequests = deletionRequestsByProfileId.get(profile.id) || [];
+      const currentRequests = await repos.deletionRequests.findByProfileId(profile.id);
       sendJson(200, createSuccessResponse(currentRequests, correlationId));
       return;
     }
@@ -798,7 +1023,7 @@ export function createUserServiceServer(options?: UserServiceOptions): {
     if (req.method === "POST" && url.pathname === "/v1/users/verify-eligibility") {
       try {
         const raw = await parseBody() as any;
-        const result = verifyOperationEligibility({
+        const result = await verifyOperationEligibility({
           userId: raw.userId || userId,
           identifierId: raw.identifierId,
           requiredPurpose: raw.requiredPurpose
@@ -815,23 +1040,36 @@ export function createUserServiceServer(options?: UserServiceOptions): {
     sendError(404, "NOT_FOUND", "Endpoint not found");
   });
 
+  const close = async () => {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (dbPool) {
+      await closeDatabasePool(dbPool);
+    }
+  };
+
   return {
     server,
     healthChecker,
-    profiles: profilesByAccountId,
-    identifiers: identifiersByProfileId,
-    consents: consentsByProfileId,
-    authorisations: authorisationsByProfileId,
-    deletionRequests: deletionRequestsByProfileId,
+    dbPool,
+    repos,
+    migrator,
+    profiles: (repos.profiles as any).profiles || new Map(),
+    identifiers: (repos.identifiers as any).identifiers || new Map(),
+    consents: (repos.consents as any).consents || new Map(),
+    authorisations: (repos.authorisations as any).authorisations || new Map(),
+    deletionRequests: (repos.deletionRequests as any).requests || new Map(),
     eventBus,
-    verifyOperationEligibility
+    verifyOperationEligibility,
+    close
   };
 }
 
 if (require.main === module) {
   const env = validateEnv(BaseEnvSchema);
   const logger = createLogger("user-service", env.LOG_LEVEL);
-  const { server } = createUserServiceServer();
+  const { server } = createUserServiceServer({
+    usePostgres: process.env.USE_POSTGRES === "true"
+  });
   const PORT = 4002;
 
   server.listen(PORT, () => {

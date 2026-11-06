@@ -3,7 +3,11 @@ import * as crypto from "node:crypto";
 import { validateEnv, BaseEnvSchema } from "@nijakavach/config";
 import { createLogger } from "@nijakavach/logger";
 import { HealthChecker, generateCorrelationId } from "@nijakavach/observability";
-import { IdempotencyTracker, calculateBackoffWithJitter, InMemoryEventBus } from "@nijakavach/event-contracts";
+import { IdempotencyTracker, calculateBackoffWithJitter, InMemoryEventBus, RabbitMQClient } from "@nijakavach/event-contracts";
+import { CircuitBreaker } from "./circuit-breaker";
+import { DiscoveryJobConsumer, ConsumerConfig, DiscoveryApiClient } from "./discovery-consumer";
+
+export { CircuitBreaker, DiscoveryJobConsumer, ConsumerConfig, DiscoveryApiClient };
 
 export interface WorkerJob<T = unknown> {
   jobId: string;
@@ -134,7 +138,7 @@ export class SourceWorkerPool {
 
     const start = Date.now();
     while (this.activeJobs.size > 0 && Date.now() - start < timeoutMs) {
-      await new Promise(r => setTimeout(r, 100));
+      await new Promise((r) => setTimeout(r, 100));
     }
 
     if (this.activeJobs.size > 0) {
@@ -164,18 +168,41 @@ export async function executeSourceCheck(params: {
   };
 }
 
-export function createSourceWorkerServer(pool = new SourceWorkerPool()): {
+export interface SourceWorkerServerOptions {
+  pool?: SourceWorkerPool;
+  consumer?: DiscoveryJobConsumer;
+  rabbitClient?: RabbitMQClient;
+}
+
+export function createSourceWorkerServer(options: SourceWorkerServerOptions = {}): {
   server: http.Server;
   healthChecker: HealthChecker;
   pool: SourceWorkerPool;
+  consumer: DiscoveryJobConsumer;
 } {
-  validateEnv(BaseEnvSchema);
+  const env = validateEnv(BaseEnvSchema);
+  const pool = options.pool ?? new SourceWorkerPool();
+  const consumer =
+    options.consumer ??
+    new DiscoveryJobConsumer({
+      internalApiKey: env.INTERNAL_SERVICE_API_KEY,
+      discoveryBaseUrl: process.env.DISCOVERY_SERVICE_URL || "http://localhost:4004",
+      isProduction: env.NODE_ENV === "production",
+      rabbitClient: options.rabbitClient
+    });
+
   const healthChecker = new HealthChecker("source-workers");
 
-  healthChecker.registerComponentCheck("rabbitmq_worker_channel", async () => ({
-    status: "UP",
-    message: `Worker pool active. Concurrency capacity: ${pool.isAcceptingJobs() ? "AVAILABLE" : "BUSY"}`
-  }));
+  healthChecker.registerComponentCheck("rabbitmq_worker_channel", async () => {
+    if (options.rabbitClient) {
+      const status = await options.rabbitClient.checkHealth();
+      return status;
+    }
+    return {
+      status: "UP",
+      message: `Worker pool active. Concurrency capacity: ${pool.isAcceptingJobs() ? "AVAILABLE" : "BUSY"}`
+    };
+  });
 
   healthChecker.registerComponentCheck("s3_storage_client", async () => ({
     status: "UP",
@@ -212,13 +239,13 @@ export function createSourceWorkerServer(pool = new SourceWorkerPool()): {
     );
   });
 
-  return { server, healthChecker, pool };
+  return { server, healthChecker, pool, consumer };
 }
 
 if (require.main === module) {
   const logger = createLogger("source-workers", "info");
   const pool = new SourceWorkerPool();
-  const { server } = createSourceWorkerServer(pool);
+  const { server } = createSourceWorkerServer({ pool });
   const PORT = 4010;
 
   server.listen(PORT, () => {

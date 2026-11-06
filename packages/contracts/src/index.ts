@@ -15,7 +15,12 @@ import {
   SourcePolicyReviewStatus,
   SourceEvidenceType,
   SourceIntegrationType,
-  SourceHealthStatus
+  SourceHealthStatus,
+  DiscoveryMatchStatus,
+  DiscoveryConfidenceLevel,
+  DiscoveryReviewStatus,
+  SourceCheckStatus,
+  CaseReviewOutcome
 } from "@nijakavach/shared-types";
 import {
   EmailSchema,
@@ -151,22 +156,97 @@ export const CreateScanRequestSchema = z.object({
 });
 export type CreateScanRequest = z.infer<typeof CreateScanRequestSchema>;
 
+export const DiscoveryJobSchema = z.object({
+  jobId: z.string().uuid(),
+  scanId: z.string().uuid(),
+  sourceCheckId: z.string().uuid(),
+  sourceId: z.string().uuid(),
+  identifierFingerprint: z.string().min(16),
+  identifierType: z.string().default("PHONE_NUMBER"),
+  correlationId: z.string().min(1),
+  attempt: z.number().int().min(1),
+  maxRetries: z.number().int().min(1),
+  createdAt: z.string()
+});
+export type DiscoveryJob = z.infer<typeof DiscoveryJobSchema>;
+
+export const IngestScanResultSchema = z.object({
+  sourceCheckId: UuidSchema,
+  sourceId: UuidSchema,
+  matchStatus: z.nativeEnum(DiscoveryMatchStatus),
+  confidenceLevel: z.nativeEnum(DiscoveryConfidenceLevel),
+  evidenceSha256: z.string().min(32).max(128),
+  observedUrl: HttpUrlSchema,
+  rawSnippet: z.string().max(4000).optional(),
+  metadata: z.record(z.unknown()).optional()
+});
+export type IngestScanResultInput = z.infer<typeof IngestScanResultSchema>;
+
+export const CancelScanRequestSchema = z.object({
+  reason: z.string().trim().max(500).optional()
+});
+export type CancelScanRequest = z.infer<typeof CancelScanRequestSchema>;
+
+export const ScanResultResponseSchema = z.object({
+  id: z.string(),
+  scanId: z.string(),
+  sourceId: z.string(),
+  matchStatus: z.nativeEnum(DiscoveryMatchStatus),
+  confidenceLevel: z.nativeEnum(DiscoveryConfidenceLevel),
+  reviewStatus: z.nativeEnum(DiscoveryReviewStatus),
+  evidenceDigestSha256: z.string(),
+  evidenceS3Key: z.string().nullable().optional(),
+  observedUrl: z.string(),
+  snippet: z.string().nullable().optional(),
+  firstDiscoveredAt: z.string(),
+  lastCheckedAt: z.string()
+});
+export type ScanResultResponse = z.infer<typeof ScanResultResponseSchema>;
+
+export const SourceCheckResponseSchema = z.object({
+  id: z.string(),
+  scanId: z.string(),
+  sourceId: z.string(),
+  status: z.nativeEnum(SourceCheckStatus),
+  attemptCount: z.number(),
+  maxRetries: z.number(),
+  failureReason: z.string().nullable().optional()
+});
+export type SourceCheckResponse = z.infer<typeof SourceCheckResponseSchema>;
+
 export const ScanResponseSchema = z.object({
   id: z.string(),
   userId: z.string(),
   identifierId: z.string(),
+  identifierType: z.string().default("PHONE_NUMBER"),
   status: z.nativeEnum(ScanStatus),
   totalSources: z.number(),
   completedSources: z.number(),
   candidatesFound: z.number(),
+  failureReason: z.string().nullable().optional(),
+  cancellationReason: z.string().nullable().optional(),
   createdAt: z.string(),
-  completedAt: z.string().nullable()
+  startedAt: z.string().nullable().optional(),
+  completedAt: z.string().nullable().optional(),
+  cancelledAt: z.string().nullable().optional(),
+  sourceChecks: z.array(z.object({ id: z.string(), sourceId: z.string(), status: z.string().optional() })).optional()
 });
 export type ScanResponse = z.infer<typeof ScanResponseSchema>;
+
+export const ScanDetailResponseSchema = ScanResponseSchema.extend({
+  results: z.array(ScanResultResponseSchema).default([])
+});
+export type ScanDetailResponse = z.infer<typeof ScanDetailResponseSchema>;
 
 // ==========================================
 // 4. Case Management Contracts
 // ==========================================
+
+export const ReviewCaseRequestSchema = z.object({
+  reviewOutcome: z.nativeEnum(CaseReviewOutcome),
+  reason: z.string().trim().max(1000).optional()
+});
+export type ReviewCaseRequest = z.infer<typeof ReviewCaseRequestSchema>;
 
 export const ConfirmCaseRequestSchema = z.object({
   confirmationNotes: z.string().max(500).optional()
@@ -178,6 +258,66 @@ export const DismissCaseRequestSchema = z.object({
 });
 export type DismissCaseRequest = z.infer<typeof DismissCaseRequestSchema>;
 
+export const IngestFindingRequestSchema = z.object({
+  scanId: UuidSchema,
+  sourceCheckId: UuidSchema,
+  userId: UuidSchema,
+  identifierId: UuidSchema.optional(),
+  identifierFingerprint: z.string().length(64),
+  maskedIdentifier: z.string().min(3).max(64),
+  sourceId: UuidSchema,
+  sourceName: z.string().min(1).max(255),
+  sourceUrl: z.string().url(),
+  matchStatus: z.nativeEnum(DiscoveryMatchStatus),
+  confidenceLevel: z.nativeEnum(DiscoveryConfidenceLevel).default(DiscoveryConfidenceLevel.EXACT),
+  evidenceSha256: z.string().length(64),
+  evidenceStorageKey: z.string().max(512).optional(),
+  evidenceData: z.string().optional(),
+  contentType: z.string().default("application/json"),
+  observedUrl: z.string().url().optional(),
+  rawSnippet: z.string().max(4000).optional(),
+  safeMetadata: z.record(z.unknown()).default({})
+});
+export type IngestFindingRequest = z.infer<typeof IngestFindingRequestSchema>;
+
+export const ListCasesQuerySchema = z.object({
+  limit: z.coerce.number().int().min(1).max(100).default(20),
+  offset: z.coerce.number().int().min(0).default(0),
+  status: z.nativeEnum(ExposureLifecycleState).optional()
+});
+export type ListCasesQuery = z.infer<typeof ListCasesQuerySchema>;
+
+export const CaseObservationResponseSchema = z.object({
+  id: z.string(),
+  caseId: z.string(),
+  scanId: z.string(),
+  sourceCheckId: z.string(),
+  sourceId: z.string(),
+  observedAt: z.string(),
+  matchStatus: z.nativeEnum(DiscoveryMatchStatus),
+  confidenceLevel: z.nativeEnum(DiscoveryConfidenceLevel),
+  evidenceReference: z.string().nullable(),
+  evidenceDigestSha256: z.string().nullable(),
+  observedUrl: z.string().nullable(),
+  rawSnippet: z.string().nullable(),
+  safeMetadata: z.record(z.unknown())
+});
+export type CaseObservationResponse = z.infer<typeof CaseObservationResponseSchema>;
+
+export const EvidenceMetadataResponseSchema = z.object({
+  id: z.string(),
+  caseId: z.string(),
+  observationId: z.string().nullable(),
+  storageKey: z.string(),
+  contentHashSha256: z.string(),
+  mimeType: z.string(),
+  byteSize: z.number(),
+  capturedAt: z.string(),
+  accessClassification: z.string(),
+  retentionUntil: z.string().nullable()
+});
+export type EvidenceMetadataResponse = z.infer<typeof EvidenceMetadataResponseSchema>;
+
 export const CaseDetailResponseSchema = z.object({
   id: z.string(),
   userId: z.string(),
@@ -186,9 +326,15 @@ export const CaseDetailResponseSchema = z.object({
   maskedIdentifier: z.string(),
   sourceUrl: z.string(),
   state: z.nativeEnum(ExposureLifecycleState),
-  discoveredAt: z.string(),
-  evidenceId: z.string().nullable(),
-  evidenceViewUrl: z.string().nullable()
+  firstDiscoveredAt: z.string(),
+  lastObservedAt: z.string(),
+  reviewedAt: z.string().nullable(),
+  reviewedBy: z.string().nullable(),
+  reviewReason: z.string().nullable(),
+  observations: z.array(CaseObservationResponseSchema).optional(),
+  evidenceList: z.array(EvidenceMetadataResponseSchema).optional(),
+  evidenceId: z.string().nullable().optional(),
+  evidenceViewUrl: z.string().nullable().optional()
 });
 export type CaseDetailResponse = z.infer<typeof CaseDetailResponseSchema>;
 

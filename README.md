@@ -166,6 +166,34 @@ docker compose -f infrastructure/docker/docker-compose.yml up -d
 | **RabbitMQ 3.13** | `5672` (AMQP), `15672` (UI) | `http://localhost:15672` | `nijakavach` / `rabbit_dev_password` |
 | **MinIO (S3)** | `9000` (API), `9001` (Console) | `http://localhost:9001` | `minioadmin` / `minioadmin` |
 
+### Windows Local Setup Instructions (When Docker / PostgreSQL Offline)
+
+If Docker Desktop or PostgreSQL is not currently installed or running on your Windows host:
+
+#### Option 1: Install Docker Desktop on Windows (Recommended)
+1. Download and install Docker Desktop for Windows from [docker.com](https://www.docker.com/products/docker-desktop/).
+2. Enable WSL 2 integration during setup.
+3. Start Docker Desktop and launch infrastructure:
+   ```powershell
+   pnpm infra:up
+   pnpm db:migrate
+   ```
+
+#### Option 2: Standalone PostgreSQL 16 via Winget
+1. Install PostgreSQL 16:
+   ```powershell
+   winget install PostgreSQL.PostgreSQL.16
+   ```
+2. Set default `postgres` password to `postgres_dev_password`:
+   ```powershell
+   psql -U postgres -c "ALTER USER postgres WITH PASSWORD 'postgres_dev_password';"
+   psql -U postgres -c "CREATE DATABASE nijakavach_dev;"
+   ```
+3. Run global bootstrap migrations:
+   ```powershell
+   pnpm db:migrate
+   ```
+
 ---
 
 ## 8. Database Architecture & Migrations
@@ -187,20 +215,76 @@ Migration files located in `infrastructure/postgres/migrations/`:
 - `001_initial_schema_and_roles.sql`: Logical schemas and least-privilege service roles (`identity_svc_role`, `sources_svc_role`, etc.).
 - `002_core_domain_tables.sql`: 34 domain tables, check constraints, indexes, and transactional outbox tables.
 - `003_source_registry_capabilities.sql`: Enterprise metadata, capability verification, evidence tracking, safe integrations, and removal procedures for schema `sources`.
+- `004_core_persistence_extensions.sql`: Schema extensions for identity accounts (`full_name`, `roles`), user identifiers & authorizations (`verification_code`, `status`, `revocation_reason`), and dedicated per-schema migration ledgers (`identity.schema_migrations`, `user_consent.schema_migrations`, `audit.schema_migrations`).
+- `005_service_role_grants_and_invariants.sql`: Least-privilege table grants, append-only rules for `audit_svc_role`, default privileges, and central migration ledger (`public.schema_migrations`).
+- `006_discovery_domain_extensions.sql`: Discovery engine domain tables (`discovery.scans`, `discovery.source_checks`, `discovery.scan_results`, `discovery.outbox_messages`, `discovery.schema_migrations`), enum checks, and least-privilege role permissions for `discovery_svc_role`.
+- `007_execution_hardening_and_idempotency.sql`: Distributed execution hardening: outbox message claim tracking (`claimed_at`, `claimed_by`, `claim_expires_at`, `PROCESSING` status), durable worker job execution tracking (`discovery.worker_job_executions` with state machine `RECEIVED`, `PROCESSING`, `SUCCEEDED`, `RETRYABLE_FAILURE`, `TERMINAL_FAILURE`), lease expiration tracking, and role grants.
+- `008_exposure_cases_and_observations.sql`: Exposure case management: point-in-time discovery observations (`cases.exposure_observations`), case review lifecycle states (`NEEDS_REVIEW`, `CONFIRMED`, `DISMISSED_AS_FALSE_POSITIVE`, `UNCERTAIN`), idempotent user/source/fingerprint unique constraint, evidence snapshot references, and `cases.schema_migrations`.
 - `seeds/dev-seed.sql`: Catalog of verified Indian directories and compliance policies.
 
-### Source Registry Service PostgreSQL Configuration
-The Source Registry Service (`apps/source-registry-service`) connects to PostgreSQL using least-privilege role `sources_svc_role`:
-- **Default Connection String**: `postgresql://sources_svc_role:sources_dev_pwd@localhost:5432/nijakavach_dev?schema=sources`
-- **Environment Variables**:
-  - `SOURCES_DB_URL`: Custom PostgreSQL connection string for the `sources` schema.
-  - `USE_POSTGRES`: `true` to enable live PostgreSQL pool; `false` to fallback to structural in-memory repositories.
-- **Service-Level Migrations**: Run automatically on boot via `SourceRegistryMigrator` tracking applied scripts in `sources.schema_migrations`.
-- **Testing Persistence**:
-  ```bash
-  # Run Source Registry unit and integration test suite
-  pnpm --filter @nijakavach/source-registry-service test
-  ```
+### Migration Ownership & Concurrency Protection Model
+
+NIJAKAVACH strictly decouples **Global Infrastructure Migrations** from **Service-Owned Migrations**:
+
+1. **Global Infrastructure Bootstrap (`pnpm db:migrate`)**:
+   - Executed using the administrative database role (`postgres` / DBA).
+   - Concurrency protected by PostgreSQL advisory lock (`SELECT pg_advisory_lock(184920412)`).
+   - Tracks version history and SHA-256 content checksums in `public.schema_migrations`.
+   - Provisions 9 logical schemas, least-privilege roles, foundational tables, and default privileges (`001` through `005`).
+   - Restricted service runtime roles **never** execute global bootstrap DDL.
+
+2. **Service-Owned Migrations (Runtime Service Migrators)**:
+   - Each service migrator (`IdentityMigrator`, `UserConsentMigrator`, `AuditMigrator`, `SourceRegistryMigrator`, `DiscoveryMigrator`, `CaseManagementMigrator`) verifies baseline readiness.
+   - Concurrency protected by dedicated per-service advisory locks:
+     - Identity Service: Advisory Lock `2001001` (`identity.schema_migrations`)
+     - User & Consent Service: Advisory Lock `2002002` (`user_consent.schema_migrations`)
+     - Audit Service: Advisory Lock `2003003` (`audit.schema_migrations`)
+     - Source Registry Service: Advisory Lock `2004004` (`sources.schema_migrations`)
+     - Discovery Service: Advisory Lock `2005005` (`discovery.schema_migrations`)
+     - Case Management Service: Advisory Lock `2006006` (`cases.schema_migrations`)
+   - Manages and applies **only** service-specific domain migrations within its assigned schema.
+
+### Core Services PostgreSQL Configuration & Least-Privilege Scoping
+
+All core services feature production-grade PostgreSQL persistence with dedicated connection pools, parameterized SQL queries, explicit transaction boundaries (`withTransaction`), and independent schema-level migrators.
+
+| Service | Schema | Restricted Role | Default Connection String | Migrator Tracker | Advisory Lock ID |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Identity Service** | `identity` | `identity_svc_role` | `postgresql://identity_svc_role:identity_dev_pwd@localhost:5432/nijakavach_dev?schema=identity` | `identity.schema_migrations` | `2001001` |
+| **User & Consent Service** | `user_consent` | `user_svc_role` | `postgresql://user_svc_role:user_dev_pwd@localhost:5432/nijakavach_dev?schema=user_consent` | `user_consent.schema_migrations` | `2002002` |
+| **Audit Service** | `audit` | `audit_svc_role` | `postgresql://audit_svc_role:audit_dev_pwd@localhost:5432/nijakavach_dev?schema=audit` | `audit.schema_migrations` | `2003003` |
+| **Source Registry Service** | `sources` | `sources_svc_role` | `postgresql://sources_svc_role:sources_dev_pwd@localhost:5432/nijakavach_dev?schema=sources` | `sources.schema_migrations` | `2004004` |
+| **Discovery Service** | `discovery` | `discovery_svc_role` | `postgresql://discovery_svc_role:discovery_dev_pwd@localhost:5432/nijakavach_dev?schema=discovery` | `discovery.schema_migrations` | `2005005` |
+| **Case Management Service** | `cases` | `cases_svc_role` | `postgresql://cases_svc_role:cases_dev_pwd@localhost:5432/nijakavach_dev?schema=cases` | `cases.schema_migrations` | `2006006` |
+
+#### Environment Variables
+- `DATABASE_URL` or `<SERVICE>_DB_URL`: Dedicated connection string per service role.
+- `USE_POSTGRES`: Defaults to `true` (or automatically active when database connection is established).
+- `NODE_ENV`: In `production`, services **strictly reject** in-memory fallbacks and report 503 DOWN on `/ready` if PostgreSQL is unreachable.
+
+#### Testing Persistence Across Core Services
+```bash
+# Run Identity Service persistence tests
+pnpm --filter @nijakavach/identity-service test
+
+# Run User & Consent Service persistence tests
+pnpm --filter @nijakavach/user-service test
+
+# Run Audit Service persistence tests
+pnpm --filter @nijakavach/audit-service test
+
+# Run Source Registry Service persistence tests
+pnpm --filter @nijakavach/source-registry-service test
+
+# Run Discovery Service foundation & persistence tests
+pnpm --filter @nijakavach/discovery-service test
+
+# Run Source Workers execution, circuit breaker & RabbitMQ tests
+pnpm --filter @nijakavach/source-workers test
+
+# Run Case Management Service domain, review pipeline & persistence tests
+pnpm --filter @nijakavach/case-management-service test
+```
 
 ---
 
@@ -278,6 +362,18 @@ All client traffic routes through the API Gateway (`http://localhost:4000`). Dir
 Run automated tests across backend foundation modules:
 
 ```bash
+# Run Discovery Engine Foundation tests (lifecycle, consent gates, evidence digests, synthetic adapter, outbox)
+pnpm --filter @nijakavach/discovery-service test
+
+# Run Source Workers tests (job consumer, circuit breaker, idempotency tracker, retry backoff, AMQP)
+pnpm --filter @nijakavach/source-workers test
+
+# Run Source Registry Service tests (catalogue, capabilities, evidence verification, procedures)
+pnpm --filter @nijakavach/source-registry-service test
+
+# Run Audit Service tests (SHA-256 hash chaining, immutable append-only ledger, tamper detection)
+pnpm --filter @nijakavach/audit-service test
+
 # Run Identity Service tests (registration, Scrypt, email verification, login, refresh rotation, password reset)
 pnpm --filter @nijakavach/identity-service test
 
@@ -287,8 +383,8 @@ pnpm --filter @nijakavach/user-service test
 # Run API Gateway foundation tests (routing, auth guard, rate limiter, header sanitization)
 pnpm --filter @nijakavach/api-gateway test
 
-# Run Source Worker pool tests (concurrency, idempotency, timeouts, retry backoff, DLQ)
-pnpm --filter @nijakavach/source-workers test
+# Run Security Package tests (AES-256-GCM, HMAC-SHA256, Scrypt, JWT, E.164 normalization)
+pnpm --filter @nijakavach/security test
 
 # Run Database and Service Communication invariants (CloudEvents, Outbox, Backoff, Timing-safe keys)
 pnpm --filter @nijakavach/test-utils test

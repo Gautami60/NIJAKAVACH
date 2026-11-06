@@ -1,5 +1,6 @@
 import * as http from "node:http";
 import * as crypto from "node:crypto";
+import { Pool } from "pg";
 import { validateEnv, BaseEnvSchema } from "@nijakavach/config";
 import { createLogger } from "@nijakavach/logger";
 import { HealthChecker, generateCorrelationId } from "@nijakavach/observability";
@@ -30,57 +31,48 @@ import {
 } from "@nijakavach/shared-types";
 import { InMemoryEventBus, EventTypes } from "@nijakavach/event-contracts";
 
-export interface AccountRecord {
-  id: string;
-  email: string;
-  passwordHash: string;
-  fullName: string;
-  roles: UserRole[];
-  status: AccountStatus;
-  emailVerified: boolean;
-  emailVerifiedAt?: string;
-  createdAt: string;
-  updatedAt: string;
-}
+import {
+  AccountRecord,
+  SessionRecord,
+  VerificationTokenRecord,
+  PasswordResetTokenRecord,
+  SecurityEventRecord,
+  OutboxRecord,
+  IdentityRepositoryBundle
+} from "./repositories/interfaces";
+import {
+  PostgresAccountRepository,
+  PostgresSessionRepository,
+  PostgresVerificationTokenRepository,
+  PostgresPasswordResetRepository,
+  PostgresSecurityEventRepository,
+  PostgresOutboxRepository
+} from "./repositories/postgres-repositories";
+import {
+  MemoryAccountRepository,
+  MemorySessionRepository,
+  MemoryVerificationTokenRepository,
+  MemoryPasswordResetRepository,
+  MemorySecurityEventRepository,
+  MemoryOutboxRepository
+} from "./repositories/memory-repositories";
+import {
+  createDatabasePool,
+  checkDatabaseHealth,
+  withTransaction,
+  closeDatabasePool
+} from "./db/pool";
+import { IdentityMigrator } from "./db/migrator";
 
-export interface SessionRecord {
-  id: string;
-  accountId: string;
-  sessionTokenHash: string;
-  ipAddress: string;
-  userAgent: string;
-  expiresAt: string;
-  revokedAt?: string;
-  createdAt: string;
-}
-
-export interface VerificationTokenRecord {
-  id: string;
-  accountId: string;
-  tokenHash: string;
-  expiresAt: string;
-  consumedAt?: string;
-  createdAt: string;
-}
-
-export interface PasswordResetTokenRecord {
-  id: string;
-  accountId: string;
-  tokenHash: string;
-  expiresAt: string;
-  consumedAt?: string;
-  createdAt: string;
-}
-
-export interface SecurityEventRecord {
-  id: string;
-  accountId: string | null;
-  eventType: SecurityEventType;
-  ipAddress: string;
-  userAgent: string;
-  metadata: Record<string, unknown>;
-  createdAt: string;
-}
+export {
+  AccountRecord,
+  SessionRecord,
+  VerificationTokenRecord,
+  PasswordResetTokenRecord,
+  SecurityEventRecord,
+  OutboxRecord,
+  IdentityRepositoryBundle
+};
 
 /**
  * Development-Only Email Delivery Adapter.
@@ -130,11 +122,17 @@ export interface IdentityServerOptions {
   jwtSecret?: string;
   internalApiKey?: string;
   eventBus?: InMemoryEventBus;
+  dbPool?: Pool;
+  usePostgres?: boolean;
+  repositories?: IdentityRepositoryBundle;
 }
 
 export function createIdentityServer(options?: IdentityServerOptions): {
   server: http.Server;
   healthChecker: HealthChecker;
+  dbPool?: Pool;
+  repos: IdentityRepositoryBundle;
+  migrator?: IdentityMigrator;
   accounts: Map<string, AccountRecord>;
   sessions: Map<string, SessionRecord>;
   emailVerifications: Map<string, VerificationTokenRecord>;
@@ -142,6 +140,7 @@ export function createIdentityServer(options?: IdentityServerOptions): {
   securityEvents: SecurityEventRecord[];
   devEmailAdapter: DevEmailDeliveryAdapter;
   eventBus: InMemoryEventBus;
+  close: () => Promise<void>;
 } {
   const env = validateEnv(BaseEnvSchema);
   const jwtSecret = options?.jwtSecret || env.JWT_SECRET;
@@ -151,37 +150,80 @@ export function createIdentityServer(options?: IdentityServerOptions): {
   const eventBus = options?.eventBus || new InMemoryEventBus();
   const devEmailAdapter = new DevEmailDeliveryAdapter();
 
-  // Primary In-Memory Repositories representing 'identity' schema
-  const accountsByEmail = new Map<string, AccountRecord>();
-  const accountsById = new Map<string, AccountRecord>();
-  const sessions = new Map<string, SessionRecord>(); // key: sessionTokenHash
-  const emailVerifications = new Map<string, VerificationTokenRecord>(); // key: tokenHash
-  const passwordResets = new Map<string, PasswordResetTokenRecord>(); // key: tokenHash
-  const securityEvents: SecurityEventRecord[] = [];
+  let dbPool: Pool | undefined = options?.dbPool;
+  let migrator: IdentityMigrator | undefined;
+  let repos: IdentityRepositoryBundle;
 
-  healthChecker.registerComponentCheck("identity_db_schema", async () => ({
-    status: "UP",
-    message: "Schema 'identity' reachable"
-  }));
+  const memoryAccountRepo = new MemoryAccountRepository();
+  const memorySessionRepo = new MemorySessionRepository();
+  const memoryVerificationRepo = new MemoryVerificationTokenRepository();
+  const memoryResetRepo = new MemoryPasswordResetRepository();
+  const memorySecurityRepo = new MemorySecurityEventRepository();
+  const memoryOutboxRepo = new MemoryOutboxRepository();
 
-  function recordSecurityEvent(
-    accountId: string | null,
-    eventType: SecurityEventType,
-    ipAddress: string,
-    userAgent: string,
-    metadata: Record<string, unknown> = {}
-  ): SecurityEventRecord {
-    const record: SecurityEventRecord = {
-      id: crypto.randomUUID(),
-      accountId,
-      eventType,
-      ipAddress,
-      userAgent,
-      metadata,
-      createdAt: new Date().toISOString()
+  const isProduction = process.env.NODE_ENV === "production";
+  const shouldTryPostgres = options?.usePostgres ?? (process.env.USE_POSTGRES === "true" || isProduction);
+
+  if (options?.repositories) {
+    repos = options.repositories;
+  } else if (shouldTryPostgres) {
+    try {
+      if (!dbPool) {
+        dbPool = createDatabasePool();
+      }
+      migrator = new IdentityMigrator(dbPool);
+      repos = {
+        accounts: new PostgresAccountRepository(dbPool),
+        sessions: new PostgresSessionRepository(dbPool),
+        emailVerifications: new PostgresVerificationTokenRepository(dbPool),
+        passwordResets: new PostgresPasswordResetRepository(dbPool),
+        securityEvents: new PostgresSecurityEventRepository(dbPool),
+        outbox: new PostgresOutboxRepository(dbPool)
+      };
+    } catch (err: any) {
+      if (isProduction) {
+        logger.error("FATAL: Failed to initialize PostgreSQL pool in production", { error: err.message });
+        throw err;
+      }
+      logger.warn("PostgreSQL unavailable; falling back to in-memory repositories in non-production", { error: err.message });
+      repos = {
+        accounts: memoryAccountRepo,
+        sessions: memorySessionRepo,
+        emailVerifications: memoryVerificationRepo,
+        passwordResets: memoryResetRepo,
+        securityEvents: memorySecurityRepo,
+        outbox: memoryOutboxRepo
+      };
+    }
+  } else {
+    repos = {
+      accounts: memoryAccountRepo,
+      sessions: memorySessionRepo,
+      emailVerifications: memoryVerificationRepo,
+      passwordResets: memoryResetRepo,
+      securityEvents: memorySecurityRepo,
+      outbox: memoryOutboxRepo
     };
-    securityEvents.push(record);
-    return record;
+  }
+
+  // Register Health Component Checks
+  if (dbPool) {
+    healthChecker.registerComponentCheck("identity_database_pool", async () => {
+      const health = await checkDatabaseHealth(dbPool!);
+      return {
+        status: health.isHealthy ? "UP" : "DOWN",
+        message: health.isHealthy
+          ? `PostgreSQL identity pool connected (${health.latencyMs}ms)`
+          : `PostgreSQL connection error: ${health.error}`
+      };
+    });
+  } else {
+    healthChecker.registerComponentCheck("identity_db_schema", async () => ({
+      status: isProduction ? "DOWN" : "UP",
+      message: isProduction
+        ? "Production database unconfigured"
+        : "Schema 'identity' active in memory (development mode)"
+    }));
   }
 
   const server = http.createServer(async (req, res) => {
@@ -247,8 +289,8 @@ export function createIdentityServer(options?: IdentityServerOptions): {
         const body = RegisterRequestSchema.parse(raw);
         const normalizedEmail = body.email.toLowerCase().trim();
 
-        if (accountsByEmail.has(normalizedEmail)) {
-          // Do not reveal unnecessary details; return clean duplicate error
+        const existing = await repos.accounts.findByEmail(normalizedEmail);
+        if (existing) {
           sendError(409, "EMAIL_EXISTS", "An account with this email address already exists.");
           return;
         }
@@ -257,43 +299,78 @@ export function createIdentityServer(options?: IdentityServerOptions): {
         const id = crypto.randomUUID();
         const now = new Date().toISOString();
 
-        const account: AccountRecord = {
+        const accountToCreate = {
           id,
           email: normalizedEmail,
-          passwordHash,
           fullName: body.fullName.trim(),
           roles: [UserRole.USER],
           status: AccountStatus.PENDING_VERIFICATION,
-          emailVerified: false,
-          createdAt: now,
-          updatedAt: now
+          emailVerified: false
         };
 
-        accountsByEmail.set(normalizedEmail, account);
-        accountsById.set(id, account);
-
-        // Generate email verification token (valid for 24h)
         const rawToken = generateSecureToken(32);
         const tokenHash = hashToken(rawToken);
-        const verificationRecord: VerificationTokenRecord = {
+        const verificationRecord = {
           id: crypto.randomUUID(),
           accountId: id,
           tokenHash,
-          expiresAt: new Date(Date.now() + 24 * 3600 * 1000).toISOString(),
-          createdAt: now
+          expiresAt: new Date(Date.now() + 24 * 3600 * 1000).toISOString()
         };
-        emailVerifications.set(tokenHash, verificationRecord);
+
+        const rawRefreshToken = `rf_${generateSecureToken(32)}`;
+        const sessionTokenHash = hashToken(rawRefreshToken);
+        const sessionToCreate = {
+          id: crypto.randomUUID(),
+          accountId: id,
+          sessionTokenHash,
+          ipAddress: clientIp,
+          userAgent,
+          expiresAt: new Date(Date.now() + 7 * 24 * 3600 * 1000).toISOString()
+        };
+
+        const securityEventToCreate = {
+          id: crypto.randomUUID(),
+          accountId: id,
+          eventType: SecurityEventType.LOGIN_SUCCESS,
+          ipAddress: clientIp,
+          userAgent,
+          metadata: { action: "ACCOUNT_REGISTERED", email: normalizedEmail }
+        };
+
+        const outboxRecord = {
+          id: crypto.randomUUID(),
+          aggregateType: "Account",
+          aggregateId: id,
+          eventType: EventTypes.USER_REGISTERED,
+          eventVersion: "1.0.0",
+          payload: { userId: id, email: normalizedEmail, registeredAt: now },
+          metadata: { correlationId, timestamp: now },
+          status: "PENDING" as const,
+          retryCount: 0
+        };
+
+        let createdAccount: AccountRecord;
+        if (dbPool) {
+          createdAccount = await withTransaction(dbPool, async (client) => {
+            const acc = await repos.accounts.create(accountToCreate, passwordHash, client);
+            await repos.emailVerifications.create(verificationRecord, client);
+            await repos.sessions.create(sessionToCreate, client);
+            await repos.securityEvents.record(securityEventToCreate, client);
+            await repos.outbox.create(outboxRecord, client);
+            return acc;
+          });
+        } else {
+          createdAccount = await repos.accounts.create(accountToCreate, passwordHash);
+          await repos.emailVerifications.create(verificationRecord);
+          await repos.sessions.create(sessionToCreate);
+          await repos.securityEvents.record(securityEventToCreate);
+          await repos.outbox.create(outboxRecord);
+        }
 
         // Deliver via development delivery adapter
         devEmailAdapter.sendEmailVerification(normalizedEmail, rawToken);
 
-        // Record security audit event
-        recordSecurityEvent(id, SecurityEventType.LOGIN_SUCCESS, clientIp, userAgent, {
-          action: "ACCOUNT_REGISTERED",
-          email: normalizedEmail
-        });
-
-        // Publish UserRegistered domain event
+        // Publish event to event bus
         await eventBus.publish(
           EventTypes.USER_REGISTERED,
           { userId: id, email: normalizedEmail, registeredAt: now },
@@ -301,25 +378,12 @@ export function createIdentityServer(options?: IdentityServerOptions): {
           "urn:nijakavach:service:identity"
         );
 
-        // Issue access token & session refresh token
+        // Issue access token
         const accessToken = generateJwt(
-          { sub: id, email: normalizedEmail, roles: account.roles },
+          { sub: id, email: normalizedEmail, roles: createdAccount.roles },
           jwtSecret,
-          900 // 15 minutes
+          900
         );
-
-        const rawRefreshToken = `rf_${generateSecureToken(32)}`;
-        const sessionTokenHash = hashToken(rawRefreshToken);
-        const session: SessionRecord = {
-          id: crypto.randomUUID(),
-          accountId: id,
-          sessionTokenHash,
-          ipAddress: clientIp,
-          userAgent,
-          expiresAt: new Date(Date.now() + 7 * 24 * 3600 * 1000).toISOString(),
-          createdAt: now
-        };
-        sessions.set(sessionTokenHash, session);
 
         logger.info("New account registered successfully", { correlationId, userId: id });
 
@@ -328,11 +392,11 @@ export function createIdentityServer(options?: IdentityServerOptions): {
           refreshToken: rawRefreshToken,
           expiresIn: 900,
           user: {
-            id: account.id,
-            email: account.email,
-            fullName: account.fullName,
-            roles: account.roles,
-            emailVerified: account.emailVerified
+            id: createdAccount.id,
+            email: createdAccount.email,
+            fullName: createdAccount.fullName,
+            roles: createdAccount.roles,
+            emailVerified: createdAccount.emailVerified
           }
         }, correlationId));
         return;
@@ -351,7 +415,7 @@ export function createIdentityServer(options?: IdentityServerOptions): {
         const body = VerifyEmailRequestSchema.parse(raw);
         const tokenHash = hashToken(body.token);
 
-        const verification = emailVerifications.get(tokenHash);
+        const verification = await repos.emailVerifications.findByTokenHash(tokenHash);
         if (!verification) {
           sendError(400, "INVALID_TOKEN", "Verification token is invalid or has expired.");
           return;
@@ -367,23 +431,32 @@ export function createIdentityServer(options?: IdentityServerOptions): {
           return;
         }
 
-        // Consume token (one-time use)
         const now = new Date().toISOString();
-        verification.consumedAt = now;
+        const securityEventToCreate = {
+          id: crypto.randomUUID(),
+          accountId: verification.accountId,
+          eventType: SecurityEventType.EMAIL_VERIFIED,
+          ipAddress: clientIp,
+          userAgent,
+          metadata: { tokenHash }
+        };
 
-        const account = accountsById.get(verification.accountId);
-        if (account) {
-          account.emailVerified = true;
-          account.emailVerifiedAt = now;
-          if (account.status === AccountStatus.PENDING_VERIFICATION) {
-            account.status = AccountStatus.ACTIVE;
-          }
-          account.updatedAt = now;
-
-          recordSecurityEvent(account.id, SecurityEventType.EMAIL_VERIFIED, clientIp, userAgent, {
-            email: account.email
+        if (dbPool) {
+          await withTransaction(dbPool, async (client) => {
+            await repos.emailVerifications.consume(tokenHash, now, client);
+            await repos.accounts.verifyEmail(verification.accountId, now, client);
+            await repos.accounts.updateStatus(verification.accountId, AccountStatus.ACTIVE, client);
+            await repos.securityEvents.record(securityEventToCreate, client);
           });
+        } else {
+          await repos.emailVerifications.consume(tokenHash, now);
+          await repos.accounts.verifyEmail(verification.accountId, now);
+          await repos.accounts.updateStatus(verification.accountId, AccountStatus.ACTIVE);
+          await repos.securityEvents.record(securityEventToCreate);
+        }
 
+        const account = await repos.accounts.findById(verification.accountId);
+        if (account) {
           await eventBus.publish(
             EventTypes.EMAIL_VERIFIED,
             { userId: account.id, email: account.email, verifiedAt: now },
@@ -414,12 +487,17 @@ export function createIdentityServer(options?: IdentityServerOptions): {
         const body = LoginRequestSchema.parse(raw);
         const normalizedEmail = body.email.toLowerCase().trim();
 
-        const account = accountsByEmail.get(normalizedEmail);
+        const account = await repos.accounts.findByEmail(normalizedEmail);
         const isValidPassword = account ? await verifyPassword(body.password, account.passwordHash) : false;
 
         if (!account || !isValidPassword) {
-          recordSecurityEvent(account ? account.id : null, SecurityEventType.LOGIN_FAILED, clientIp, userAgent, {
-            attemptedEmail: normalizedEmail
+          await repos.securityEvents.record({
+            id: crypto.randomUUID(),
+            accountId: account ? account.id : null,
+            eventType: SecurityEventType.LOGIN_FAILED,
+            ipAddress: clientIp,
+            userAgent,
+            metadata: { attemptedEmail: normalizedEmail }
           });
           sendError(401, "INVALID_CREDENTIALS", "Invalid email or password.");
           return;
@@ -435,7 +513,6 @@ export function createIdentityServer(options?: IdentityServerOptions): {
           return;
         }
 
-        const now = new Date().toISOString();
         const accessToken = generateJwt(
           { sub: account.id, email: account.email, roles: account.roles },
           jwtSecret,
@@ -444,20 +521,33 @@ export function createIdentityServer(options?: IdentityServerOptions): {
 
         const rawRefreshToken = `rf_${generateSecureToken(32)}`;
         const sessionTokenHash = hashToken(rawRefreshToken);
-        const session: SessionRecord = {
+        const sessionToCreate = {
           id: crypto.randomUUID(),
           accountId: account.id,
           sessionTokenHash,
           ipAddress: clientIp,
           userAgent,
-          expiresAt: new Date(Date.now() + 7 * 24 * 3600 * 1000).toISOString(),
-          createdAt: now
+          expiresAt: new Date(Date.now() + 7 * 24 * 3600 * 1000).toISOString()
         };
-        sessions.set(sessionTokenHash, session);
 
-        recordSecurityEvent(account.id, SecurityEventType.LOGIN_SUCCESS, clientIp, userAgent, {
-          sessionId: session.id
-        });
+        const secEvent = {
+          id: crypto.randomUUID(),
+          accountId: account.id,
+          eventType: SecurityEventType.LOGIN_SUCCESS,
+          ipAddress: clientIp,
+          userAgent,
+          metadata: { sessionId: sessionToCreate.id }
+        };
+
+        if (dbPool) {
+          await withTransaction(dbPool, async (client) => {
+            await repos.sessions.create(sessionToCreate, client);
+            await repos.securityEvents.record(secEvent, client);
+          });
+        } else {
+          await repos.sessions.create(sessionToCreate);
+          await repos.securityEvents.record(secEvent);
+        }
 
         logger.info("User authenticated successfully", { correlationId, userId: account.id });
 
@@ -489,42 +579,41 @@ export function createIdentityServer(options?: IdentityServerOptions): {
         const body = RefreshTokenRequestSchema.parse(raw);
         const tokenHash = hashToken(body.refreshToken);
 
-        const session = sessions.get(tokenHash);
+        const session = await repos.sessions.findByTokenHash(tokenHash);
         if (!session) {
           sendError(401, "INVALID_SESSION", "Invalid or revoked refresh token.");
           return;
         }
 
+        const now = new Date().toISOString();
+
         if (session.revokedAt) {
           // Token reuse detected! Revoke all sessions for this account as security defense
-          for (const s of sessions.values()) {
-            if (s.accountId === session.accountId && !s.revokedAt) {
-              s.revokedAt = new Date().toISOString();
-            }
-          }
-          recordSecurityEvent(session.accountId, SecurityEventType.SESSION_REVOKED, clientIp, userAgent, {
-            reason: "REFRESH_TOKEN_REUSE_DETECTED"
+          await repos.sessions.revokeAllForAccount(session.accountId, now);
+          await repos.securityEvents.record({
+            id: crypto.randomUUID(),
+            accountId: session.accountId,
+            eventType: SecurityEventType.SESSION_REVOKED,
+            ipAddress: clientIp,
+            userAgent,
+            metadata: { reason: "REFRESH_TOKEN_REUSE_DETECTED" }
           });
           sendError(401, "TOKEN_REUSE_DETECTED", "Refresh token reuse detected. All active sessions have been invalidated.");
           return;
         }
 
         if (new Date(session.expiresAt).getTime() < Date.now()) {
-          session.revokedAt = new Date().toISOString();
+          await repos.sessions.revoke(tokenHash, now);
           sendError(401, "SESSION_EXPIRED", "Session expired. Please log in again.");
           return;
         }
 
-        const account = accountsById.get(session.accountId);
+        const account = await repos.accounts.findById(session.accountId);
         if (!account || account.status === AccountStatus.SUSPENDED || account.status === AccountStatus.DELETED) {
-          session.revokedAt = new Date().toISOString();
+          await repos.sessions.revoke(tokenHash, now);
           sendError(403, "ACCOUNT_INACTIVE", "Account is not active.");
           return;
         }
-
-        // Rotate: Invalidate current refresh token immediately
-        const now = new Date().toISOString();
-        session.revokedAt = now;
 
         // Issue new token pair
         const newAccessToken = generateJwt(
@@ -535,16 +624,24 @@ export function createIdentityServer(options?: IdentityServerOptions): {
 
         const newRawRefreshToken = `rf_${generateSecureToken(32)}`;
         const newSessionTokenHash = hashToken(newRawRefreshToken);
-        const newSession: SessionRecord = {
+        const newSession = {
           id: crypto.randomUUID(),
           accountId: account.id,
           sessionTokenHash: newSessionTokenHash,
           ipAddress: clientIp,
           userAgent,
-          expiresAt: new Date(Date.now() + 7 * 24 * 3600 * 1000).toISOString(),
-          createdAt: now
+          expiresAt: new Date(Date.now() + 7 * 24 * 3600 * 1000).toISOString()
         };
-        sessions.set(newSessionTokenHash, newSession);
+
+        if (dbPool) {
+          await withTransaction(dbPool, async (client) => {
+            await repos.sessions.revoke(tokenHash, now, client);
+            await repos.sessions.create(newSession, client);
+          });
+        } else {
+          await repos.sessions.revoke(tokenHash, now);
+          await repos.sessions.create(newSession);
+        }
 
         sendJson(200, createSuccessResponse({
           accessToken: newAccessToken,
@@ -568,11 +665,17 @@ export function createIdentityServer(options?: IdentityServerOptions): {
 
         if (body.refreshToken) {
           const tokenHash = hashToken(body.refreshToken);
-          const session = sessions.get(tokenHash);
+          const session = await repos.sessions.findByTokenHash(tokenHash);
           if (session && !session.revokedAt) {
-            session.revokedAt = new Date().toISOString();
-            recordSecurityEvent(session.accountId, SecurityEventType.SESSION_REVOKED, clientIp, userAgent, {
-              reason: "USER_LOGOUT"
+            const now = new Date().toISOString();
+            await repos.sessions.revoke(tokenHash, now);
+            await repos.securityEvents.record({
+              id: crypto.randomUUID(),
+              accountId: session.accountId,
+              eventType: SecurityEventType.SESSION_REVOKED,
+              ipAddress: clientIp,
+              userAgent,
+              metadata: { reason: "USER_LOGOUT" }
             });
           }
         }
@@ -596,22 +699,37 @@ export function createIdentityServer(options?: IdentityServerOptions): {
         const body = ForgotPasswordRequestSchema.parse(raw);
         const normalizedEmail = body.email.toLowerCase().trim();
 
-        const account = accountsByEmail.get(normalizedEmail);
+        const account = await repos.accounts.findByEmail(normalizedEmail);
         if (account && account.status !== AccountStatus.DELETED) {
           const rawResetToken = generateSecureToken(32);
           const tokenHash = hashToken(rawResetToken);
-          const resetRecord: PasswordResetTokenRecord = {
+          const resetRecord = {
             id: crypto.randomUUID(),
             accountId: account.id,
             tokenHash,
-            expiresAt: new Date(Date.now() + 3600 * 1000).toISOString(), // 1 hour
-            createdAt: new Date().toISOString()
+            expiresAt: new Date(Date.now() + 3600 * 1000).toISOString()
           };
-          passwordResets.set(tokenHash, resetRecord);
+
+          const secEvent = {
+            id: crypto.randomUUID(),
+            accountId: account.id,
+            eventType: SecurityEventType.PASSWORD_RESET_REQUESTED,
+            ipAddress: clientIp,
+            userAgent,
+            metadata: {}
+          };
+
+          if (dbPool) {
+            await withTransaction(dbPool, async (client) => {
+              await repos.passwordResets.create(resetRecord, client);
+              await repos.securityEvents.record(secEvent, client);
+            });
+          } else {
+            await repos.passwordResets.create(resetRecord);
+            await repos.securityEvents.record(secEvent);
+          }
 
           devEmailAdapter.sendPasswordReset(account.email, rawResetToken);
-
-          recordSecurityEvent(account.id, SecurityEventType.PASSWORD_RESET_REQUESTED, clientIp, userAgent);
         }
 
         // Generic response to prevent user enumeration
@@ -634,7 +752,7 @@ export function createIdentityServer(options?: IdentityServerOptions): {
         const body = ResetPasswordRequestSchema.parse(raw);
         const tokenHash = hashToken(body.token);
 
-        const resetRecord = passwordResets.get(tokenHash);
+        const resetRecord = await repos.passwordResets.findByTokenHash(tokenHash);
         if (!resetRecord) {
           sendError(400, "INVALID_TOKEN", "Password reset token is invalid or has expired.");
           return;
@@ -650,25 +768,37 @@ export function createIdentityServer(options?: IdentityServerOptions): {
           return;
         }
 
-        const account = accountsById.get(resetRecord.accountId);
+        const account = await repos.accounts.findById(resetRecord.accountId);
         if (!account) {
           sendError(400, "ACCOUNT_NOT_FOUND", "Account no longer exists.");
           return;
         }
 
         const now = new Date().toISOString();
-        resetRecord.consumedAt = now;
-        account.passwordHash = await hashPassword(body.newPassword);
-        account.updatedAt = now;
+        const newPasswordHash = await hashPassword(body.newPassword);
 
-        // Invalidate all active sessions after password reset
-        for (const s of sessions.values()) {
-          if (s.accountId === account.id && !s.revokedAt) {
-            s.revokedAt = now;
-          }
+        const secEvent = {
+          id: crypto.randomUUID(),
+          accountId: account.id,
+          eventType: SecurityEventType.PASSWORD_RESET_COMPLETED,
+          ipAddress: clientIp,
+          userAgent,
+          metadata: {}
+        };
+
+        if (dbPool) {
+          await withTransaction(dbPool, async (client) => {
+            await repos.passwordResets.consume(tokenHash, now, client);
+            await repos.accounts.updatePassword(account.id, newPasswordHash, client);
+            await repos.sessions.revokeAllForAccount(account.id, now, client);
+            await repos.securityEvents.record(secEvent, client);
+          });
+        } else {
+          await repos.passwordResets.consume(tokenHash, now);
+          await repos.accounts.updatePassword(account.id, newPasswordHash);
+          await repos.sessions.revokeAllForAccount(account.id, now);
+          await repos.securityEvents.record(secEvent);
         }
-
-        recordSecurityEvent(account.id, SecurityEventType.PASSWORD_RESET_COMPLETED, clientIp, userAgent);
 
         logger.info("Password reset completed successfully", { correlationId, accountId: account.id });
 
@@ -693,7 +823,7 @@ export function createIdentityServer(options?: IdentityServerOptions): {
           return;
         }
 
-        const account = accountsById.get(userId);
+        const account = await repos.accounts.findById(userId);
         if (!account) {
           sendError(404, "ACCOUNT_NOT_FOUND", "Account not found.");
           return;
@@ -709,17 +839,28 @@ export function createIdentityServer(options?: IdentityServerOptions): {
         }
 
         const now = new Date().toISOString();
-        account.passwordHash = await hashPassword(body.newPassword);
-        account.updatedAt = now;
+        const newPasswordHash = await hashPassword(body.newPassword);
 
-        // Invalidate all active sessions
-        for (const s of sessions.values()) {
-          if (s.accountId === account.id && !s.revokedAt) {
-            s.revokedAt = now;
-          }
+        const secEvent = {
+          id: crypto.randomUUID(),
+          accountId: account.id,
+          eventType: SecurityEventType.PASSWORD_CHANGED,
+          ipAddress: clientIp,
+          userAgent,
+          metadata: {}
+        };
+
+        if (dbPool) {
+          await withTransaction(dbPool, async (client) => {
+            await repos.accounts.updatePassword(account.id, newPasswordHash, client);
+            await repos.sessions.revokeAllForAccount(account.id, now, client);
+            await repos.securityEvents.record(secEvent, client);
+          });
+        } else {
+          await repos.accounts.updatePassword(account.id, newPasswordHash);
+          await repos.sessions.revokeAllForAccount(account.id, now);
+          await repos.securityEvents.record(secEvent);
         }
-
-        recordSecurityEvent(account.id, SecurityEventType.PASSWORD_CHANGED, clientIp, userAgent);
 
         logger.info("User changed password", { correlationId, userId: account.id });
 
@@ -738,34 +879,50 @@ export function createIdentityServer(options?: IdentityServerOptions): {
     // =========================================================================
     if (req.method === "GET" && url.pathname === "/v1/identity/security-events") {
       const userId = req.headers["x-user-id"] as string | undefined;
-      const filtered = userId
-        ? securityEvents.filter(e => e.accountId === userId)
-        : securityEvents;
+      let events: SecurityEventRecord[];
+      if (userId) {
+        events = await repos.securityEvents.listByAccountId(userId);
+      } else {
+        events = await repos.securityEvents.listByAccountId("", 100);
+      }
 
-      sendJson(200, createSuccessResponse(filtered, correlationId));
+      sendJson(200, createSuccessResponse(events, correlationId));
       return;
     }
 
     sendError(404, "NOT_FOUND", "Endpoint not found");
   });
 
+  const close = async () => {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (dbPool) {
+      await closeDatabasePool(dbPool);
+    }
+  };
+
   return {
     server,
     healthChecker,
-    accounts: accountsByEmail,
-    sessions,
-    emailVerifications,
-    passwordResets,
-    securityEvents,
+    dbPool,
+    repos,
+    migrator,
+    accounts: (repos.accounts as any).accounts || new Map(),
+    sessions: (repos.sessions as any).sessions || new Map(),
+    emailVerifications: (repos.emailVerifications as any).tokens || new Map(),
+    passwordResets: (repos.passwordResets as any).resets || new Map(),
+    securityEvents: (repos.securityEvents as any).events || [],
     devEmailAdapter,
-    eventBus
+    eventBus,
+    close
   };
 }
 
 if (require.main === module) {
   const env = validateEnv(BaseEnvSchema);
   const logger = createLogger("identity-service", env.LOG_LEVEL);
-  const { server } = createIdentityServer();
+  const { server } = createIdentityServer({
+    usePostgres: process.env.USE_POSTGRES === "true"
+  });
   const PORT = 4001;
 
   server.listen(PORT, () => {

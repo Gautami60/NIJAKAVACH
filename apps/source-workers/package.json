@@ -7,7 +7,7 @@
     "start": "node dist/main.js",
     "dev": "tsx watch src/main.ts",
     "typecheck": "tsc --noEmit",
-    "test": "node --test dist/main.test.js"
+    "test": "node --test dist/main.test.js dist/rabbitmq.integration.test.js"
   },
   "dependencies": {
     "@nijakavach/config": "workspace:*",

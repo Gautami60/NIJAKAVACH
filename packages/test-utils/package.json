@@ -7,7 +7,7 @@
   "scripts": {
     "build": "tsc",
     "typecheck": "tsc --noEmit",
-    "test": "node --test dist/database-invariants.test.js dist/service-communication.test.js",
+    "test": "node --test dist/database-invariants.test.js dist/service-communication.test.js dist/end-to-end-journey.test.js dist/live-cross-service.integration.test.js",
     "lint": "echo 'No lint needed for test-utils'"
   },
   "dependencies": {
