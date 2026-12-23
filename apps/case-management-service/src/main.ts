@@ -351,7 +351,7 @@ export function createCaseManagementServer(options?: CaseManagementOptions): {
         // Record audit logs
         if (isNewCase) {
           await auditClient.recordEvent({
-            actorType: "SYSTEM_WORKER",
+            actorType: "SYSTEM_DAEMON",
             actorId: "discovery-engine",
             action: "CASE_CREATED",
             entityId: caseRecord!.id,
@@ -362,7 +362,7 @@ export function createCaseManagementServer(options?: CaseManagementOptions): {
         }
 
         await auditClient.recordEvent({
-          actorType: "SYSTEM_WORKER",
+          actorType: "SYSTEM_DAEMON",
           actorId: "discovery-engine",
           action: "OBSERVATION_INGESTED",
           entityId: caseRecord!.id,

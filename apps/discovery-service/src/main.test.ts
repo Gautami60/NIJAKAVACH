@@ -827,4 +827,37 @@ describe("Discovery Engine Foundation Tests", () => {
     // Scans are already cancelled, count is 0, no error thrown
     assert.strictEqual(res2.body.cancelledScansCount, 0);
   });
+
+  test("27. Outbox Dispatcher graceful shutdown awaits active poll before returning", async () => {
+    const { OutboxDispatcherService } = require("./services/outbox-dispatcher-service");
+    let claimResolved = false;
+    let stopResolvedBeforeClaim = false;
+
+    const slowOutboxRepo = {
+      async claimPending() {
+        await new Promise((r) => setTimeout(r, 120));
+        claimResolved = true;
+        return [];
+      },
+      async markDispatched() {},
+      async incrementRetry() {},
+      async findPending() { return []; },
+      async insert() {}
+    };
+
+    const testDispatcher = new OutboxDispatcherService({
+      outboxRepo: slowOutboxRepo,
+      pollIntervalMs: 5000
+    });
+
+    const activePoll = testDispatcher.dispatchPendingBatch();
+    await new Promise((r) => setTimeout(r, 20));
+    const stopPromise = testDispatcher.stop().then(() => {
+      if (!claimResolved) stopResolvedBeforeClaim = true;
+    });
+
+    await Promise.all([activePoll, stopPromise]);
+    assert.strictEqual(claimResolved, true, "Active outbox poll must finish during shutdown");
+    assert.strictEqual(stopResolvedBeforeClaim, false, "stop() must not resolve before active poll completes");
+  });
 });

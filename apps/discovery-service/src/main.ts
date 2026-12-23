@@ -940,7 +940,7 @@ export function createDiscoveryServer(options?: DiscoveryServiceOptions) {
   });
 
   const close = async () => {
-    dispatcher.stop();
+    await dispatcher.stop();
     await new Promise<void>((resolve) => server.close(() => resolve()));
     if (dbPool) {
       await closeDatabasePool(dbPool);

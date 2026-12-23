@@ -53,12 +53,14 @@ describe("User & Consent PostgreSQL Persistence & Integration Tests", () => {
     }
   });
 
-  test("1. PostgreSQL connectivity check and user_svc_role authentication", { skip: !isPostgresAvailable }, async () => {
+  test("1. PostgreSQL connectivity check and user_svc_role authentication", async (t) => {
+    if (!isPostgresAvailable) { t.skip("PostgreSQL offline"); return; }
     const health = await checkDatabaseHealth(pool!);
     assert.strictEqual(health.isHealthy, true, "Database should be reachable");
   });
 
-  test("2. Least-privilege role boundaries: user_svc_role cannot access identity or sources schemas", { skip: !isPostgresAvailable }, async () => {
+  test("2. Least-privilege role boundaries: user_svc_role cannot access identity or sources schemas", async (t) => {
+    if (!isPostgresAvailable) { t.skip("PostgreSQL offline"); return; }
     let crossSchemaBlocked = false;
     try {
       await pool!.query("SELECT * FROM identity.accounts LIMIT 1;");
@@ -68,14 +70,16 @@ describe("User & Consent PostgreSQL Persistence & Integration Tests", () => {
     assert.strictEqual(crossSchemaBlocked, true, "user_svc_role must be denied access to identity schema");
   });
 
-  test("3. Migrator verifies schema readiness, enforces advisory locks, and tracks versions in user_consent.schema_migrations", { skip: !isPostgresAvailable }, async () => {
+  test("3. Migrator verifies schema readiness, enforces advisory locks, and tracks versions in user_consent.schema_migrations", async (t) => {
+    if (!isPostgresAvailable) { t.skip("PostgreSQL offline"); return; }
     const migrator = new UserConsentMigrator(pool!);
     const result = await migrator.migrate();
     assert.ok(Array.isArray(result.applied));
     assert.ok(Array.isArray(result.skipped));
   });
 
-  test("4. User profile persistence and updates", { skip: !isPostgresAvailable }, async () => {
+  test("4. User profile persistence and updates", async (t) => {
+    if (!isPostgresAvailable) { t.skip("PostgreSQL offline"); return; }
     const profileRepo = new PostgresUserProfileRepository(pool!);
     const accountId = crypto.randomUUID();
     const profileId = crypto.randomUUID();
@@ -98,7 +102,8 @@ describe("User & Consent PostgreSQL Persistence & Integration Tests", () => {
     assert.strictEqual(updated.fullName, "Dr. Ananya Iyer");
   });
 
-  test("5. Encrypted identifier persistence, HMAC fingerprinting, and unique constraint (uq_user_identifier)", { skip: !isPostgresAvailable }, async () => {
+  test("5. Encrypted identifier persistence, HMAC fingerprinting, and unique constraint (uq_user_identifier)", async (t) => {
+    if (!isPostgresAvailable) { t.skip("PostgreSQL offline"); return; }
     const profileRepo = new PostgresUserProfileRepository(pool!);
     const identifierRepo = new PostgresPersonalIdentifierRepository(pool!);
 
@@ -155,7 +160,8 @@ describe("User & Consent PostgreSQL Persistence & Integration Tests", () => {
     assert.strictEqual(duplicateRejected, true, "Duplicate identifier fingerprint for same user must be rejected");
   });
 
-  test("6. Purpose-specific consent grant, active checking, and withdrawal history preservation", { skip: !isPostgresAvailable }, async () => {
+  test("6. Purpose-specific consent grant, active checking, and withdrawal history preservation", async (t) => {
+    if (!isPostgresAvailable) { t.skip("PostgreSQL offline"); return; }
     const profileRepo = new PostgresUserProfileRepository(pool!);
     const consentRepo = new PostgresConsentRecordRepository(pool!);
 
@@ -200,7 +206,8 @@ describe("User & Consent PostgreSQL Persistence & Integration Tests", () => {
     assert.strictEqual(allConsents[0]?.withdrawalReason, "Consumer opted out");
   });
 
-  test("7. Action-specific statutory authorisation creation and revocation", { skip: !isPostgresAvailable }, async () => {
+  test("7. Action-specific statutory authorisation creation and revocation", async (t) => {
+    if (!isPostgresAvailable) { t.skip("PostgreSQL offline"); return; }
     const profileRepo = new PostgresUserProfileRepository(pool!);
     const authRepo = new PostgresAuthorisationRecordRepository(pool!);
 
@@ -234,7 +241,8 @@ describe("User & Consent PostgreSQL Persistence & Integration Tests", () => {
     assert.strictEqual(revoked.revocationReason, "User cancelled removal request");
   });
 
-  test("8. Transaction rollback: on error, neither consent nor outbox event persists", { skip: !isPostgresAvailable }, async () => {
+  test("8. Transaction rollback: on error, neither consent nor outbox event persists", async (t) => {
+    if (!isPostgresAvailable) { t.skip("PostgreSQL offline"); return; }
     const profileRepo = new PostgresUserProfileRepository(pool!);
     const consentRepo = new PostgresConsentRecordRepository(pool!);
 

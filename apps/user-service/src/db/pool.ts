@@ -17,6 +17,7 @@ export function createDatabasePool(customConfig?: PoolConfig): Pool {
 
   const config: PoolConfig = {
     connectionString,
+    options: "-c search_path=user_consent,public -c statement_timeout=10000",
     max: process.env.PG_MAX_POOL_SIZE ? parseInt(process.env.PG_MAX_POOL_SIZE, 10) : 10,
     idleTimeoutMillis: process.env.PG_IDLE_TIMEOUT_MS ? parseInt(process.env.PG_IDLE_TIMEOUT_MS, 10) : 30000,
     connectionTimeoutMillis: process.env.PG_CONNECTION_TIMEOUT_MS ? parseInt(process.env.PG_CONNECTION_TIMEOUT_MS, 10) : 5000,
@@ -24,12 +25,6 @@ export function createDatabasePool(customConfig?: PoolConfig): Pool {
   };
 
   const pool = new Pool(config);
-
-  pool.on("connect", (client) => {
-    client.query("SET search_path TO user_consent, public; SET statement_timeout = 10000;").catch((err) => {
-      logger.warn("Failed to set connection defaults for user_consent pool", { error: err.message });
-    });
-  });
 
   pool.on("error", (err) => {
     logger.error("Unexpected error on idle PostgreSQL client in user_consent pool", { error: err.message });

@@ -45,12 +45,14 @@ describe("Identity PostgreSQL Persistence & Integration Tests", () => {
     }
   });
 
-  test("1. PostgreSQL connectivity check and role authentication", { skip: !isPostgresAvailable }, async () => {
+  test("1. PostgreSQL connectivity check and role authentication", async (t) => {
+    if (!isPostgresAvailable) { t.skip("PostgreSQL offline"); return; }
     const health = await checkDatabaseHealth(pool!);
     assert.strictEqual(health.isHealthy, true, "Database should be reachable");
   });
 
-  test("2. Least-privilege role boundaries: identity_svc_role cannot access user_consent or sources schemas", { skip: !isPostgresAvailable }, async () => {
+  test("2. Least-privilege role boundaries: identity_svc_role cannot access user_consent or sources schemas", async (t) => {
+    if (!isPostgresAvailable) { t.skip("PostgreSQL offline"); return; }
     let crossSchemaBlocked = false;
     try {
       await pool!.query("SELECT * FROM user_consent.user_profiles LIMIT 1;");
@@ -60,14 +62,16 @@ describe("Identity PostgreSQL Persistence & Integration Tests", () => {
     assert.strictEqual(crossSchemaBlocked, true, "identity_svc_role must be denied access to user_consent schema");
   });
 
-  test("3. Migrator verifies schema readiness, enforces advisory locks, and tracks versions in identity.schema_migrations", { skip: !isPostgresAvailable }, async () => {
+  test("3. Migrator verifies schema readiness, enforces advisory locks, and tracks versions in identity.schema_migrations", async (t) => {
+    if (!isPostgresAvailable) { t.skip("PostgreSQL offline"); return; }
     const migrator = new IdentityMigrator(pool!);
     const result = await migrator.migrate();
     assert.ok(Array.isArray(result.applied));
     assert.ok(Array.isArray(result.skipped));
   });
 
-  test("4. Transaction rollback: on error, neither account, credentials, nor verification tokens persist", { skip: !isPostgresAvailable }, async () => {
+  test("4. Transaction rollback: on error, neither account, credentials, nor verification tokens persist", async (t) => {
+    if (!isPostgresAvailable) { t.skip("PostgreSQL offline"); return; }
     const accountRepo = new PostgresAccountRepository(pool!);
     const verificationRepo = new PostgresVerificationTokenRepository(pool!);
     const testEmail = `rollback-${Date.now()}@example.in`;
@@ -103,7 +107,8 @@ describe("Identity PostgreSQL Persistence & Integration Tests", () => {
     assert.strictEqual(queriedAccount, null, "Account must not persist after rollback");
   });
 
-  test("5. Account and Credentials persistence, scrypt verification, and unique email constraint (23505)", { skip: !isPostgresAvailable }, async () => {
+  test("5. Account and Credentials persistence, scrypt verification, and unique email constraint (23505)", async (t) => {
+    if (!isPostgresAvailable) { t.skip("PostgreSQL offline"); return; }
     const accountRepo = new PostgresAccountRepository(pool!);
     const testEmail = `persist-${Date.now()}@example.in`;
     const password = "SecureIntegrationPassword123!";
@@ -143,10 +148,21 @@ describe("Identity PostgreSQL Persistence & Integration Tests", () => {
     assert.strictEqual(duplicateRejected, true, "Duplicate email registration must violate constraint 23505");
   });
 
-  test("6. Sessions persistence, token rotation, and reuse revocation", { skip: !isPostgresAvailable }, async () => {
+  test("6. Sessions persistence, token rotation, and reuse revocation", async (t) => {
+    if (!isPostgresAvailable) { t.skip("PostgreSQL offline"); return; }
+    const accountRepo = new PostgresAccountRepository(pool!);
     const sessionRepo = new PostgresSessionRepository(pool!);
     const accountId = crypto.randomUUID();
     const tokenHash1 = hashToken(`test-refresh-token-1-${Date.now()}`);
+
+    await accountRepo.create({
+      id: accountId,
+      email: `session-${Date.now()}@example.in`,
+      fullName: "Session Test User",
+      roles: [UserRole.USER],
+      status: AccountStatus.ACTIVE,
+      emailVerified: true
+    }, await hashPassword("SessionTestPass123!"));
 
     const session = await sessionRepo.create({
       id: crypto.randomUUID(),

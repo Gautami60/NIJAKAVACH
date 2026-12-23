@@ -11,6 +11,7 @@ export function createDatabasePool(customConfig?: PoolConfig): Pool {
 
   const config: PoolConfig = {
     connectionString,
+    options: "-c search_path=cases,public -c statement_timeout=10000",
     max: parseInt(process.env.DB_POOL_MAX || "10", 10),
     idleTimeoutMillis: parseInt(process.env.DB_POOL_IDLE_TIMEOUT_MS || "30000", 10),
     connectionTimeoutMillis: parseInt(process.env.DB_POOL_CONN_TIMEOUT_MS || "5000", 10),

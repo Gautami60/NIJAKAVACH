@@ -138,7 +138,9 @@ export async function runGlobalMigrations(adminDbUrl: string): Promise<{
       { version: "005", name: "service_role_grants_and_invariants", file: "005_service_role_grants_and_invariants.sql" },
       { version: "006", name: "discovery_domain_extensions", file: "006_discovery_domain_extensions.sql" },
       { version: "007", name: "execution_hardening_and_idempotency", file: "007_execution_hardening_and_idempotency.sql" },
-      { version: "008", name: "exposure_cases_and_observations", file: "008_exposure_cases_and_observations.sql" }
+      { version: "008", name: "exposure_cases_and_observations", file: "008_exposure_cases_and_observations.sql" },
+      { version: "009", name: "remediate_migrations_constraints_and_privileges", file: "009_remediate_migrations_constraints_and_privileges.sql" },
+      { version: "010", name: "align_security_events_check_constraint", file: "010_align_security_events_check_constraint.sql" }
     ];
 
     for (const m of migrationFiles) {
@@ -205,7 +207,9 @@ async function main() {
     "005_service_role_grants_and_invariants.sql",
     "006_discovery_domain_extensions.sql",
     "007_execution_hardening_and_idempotency.sql",
-    "008_exposure_cases_and_observations.sql"
+    "008_exposure_cases_and_observations.sql",
+    "009_remediate_migrations_constraints_and_privileges.sql",
+    "010_align_security_events_check_constraint.sql"
   ];
 
   let combinedSql = "";

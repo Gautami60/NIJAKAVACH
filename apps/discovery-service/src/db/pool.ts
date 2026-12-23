@@ -19,21 +19,13 @@ export function createDatabasePool(config?: DatabasePoolConfig): Pool {
     process.env.DATABASE_URL ||
     defaultUrl;
 
+  const statementTimeout = config?.statementTimeoutMs || 10000;
   const pool = new Pool({
     connectionString,
+    options: `-c search_path=discovery,public -c statement_timeout=${statementTimeout}`,
     max: config?.maxConnections || 10,
     idleTimeoutMillis: config?.idleTimeoutMillis || 30000,
     connectionTimeoutMillis: config?.connectionTimeoutMillis || 5000
-  });
-
-  pool.on("connect", async (client: PoolClient) => {
-    try {
-      const statementTimeout = config?.statementTimeoutMs || 10000;
-      await client.query(`SET statement_timeout = '${statementTimeout}';`);
-      await client.query("SET search_path TO discovery, public;");
-    } catch (err: any) {
-      logger.error("Failed to initialize discovery database client session settings", { error: err.message });
-    }
   });
 
   pool.on("error", (err: Error) => {

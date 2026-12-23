@@ -26,8 +26,10 @@ export class OutboxDispatcherService {
   private leaseDurationMs: number;
   private dispatcherId: string;
   private isRunning = false;
+  private isStopping = false;
   private timer: NodeJS.Timeout | null = null;
   private isProcessing = false;
+  private activeDispatchPromise: Promise<{ dispatched: number; failed: number }> | null = null;
 
   constructor(options: OutboxDispatcherOptions) {
     this.outboxRepo = options.outboxRepo;
@@ -43,6 +45,7 @@ export class OutboxDispatcherService {
   start(): void {
     if (this.isRunning) return;
     this.isRunning = true;
+    this.isStopping = false;
     logger.info(`Starting Outbox Dispatcher (polling every ${this.pollIntervalMs}ms, batchSize: ${this.batchSize})`);
 
     const poll = async () => {
@@ -61,11 +64,19 @@ export class OutboxDispatcherService {
     this.timer = setTimeout(poll, this.pollIntervalMs);
   }
 
-  stop(): void {
+  async stop(): Promise<void> {
     this.isRunning = false;
+    this.isStopping = true;
     if (this.timer) {
       clearTimeout(this.timer);
       this.timer = null;
+    }
+    if (this.activeDispatchPromise) {
+      try {
+        await this.activeDispatchPromise;
+      } catch {
+        // Error already logged inside polling cycle
+      }
     }
     logger.info("Outbox Dispatcher stopped");
   }
@@ -76,46 +87,57 @@ export class OutboxDispatcherService {
     }
 
     this.isProcessing = true;
-    let dispatched = 0;
-    let failed = 0;
+    const run = async (): Promise<{ dispatched: number; failed: number }> => {
+      let dispatched = 0;
+      let failed = 0;
 
-    try {
-      const messages = await this.outboxRepo.claimPending(
-        this.batchSize,
-        this.leaseDurationMs,
-        this.dispatcherId
-      );
-      if (messages.length === 0) {
-        return { dispatched: 0, failed: 0 };
-      }
-
-      logger.info(`Claimed ${messages.length} pending outbox messages for dispatch`);
-
-      for (const msg of messages) {
-        const correlationId = (msg.metadata?.correlationId as string) || "corr-unknown";
-
-        try {
-          await this.publishMessage(msg, correlationId);
-          await this.outboxRepo.markDispatched(msg.id);
-          dispatched++;
-          logger.info(`Successfully dispatched outbox event ${msg.eventType} [msgId: ${msg.id}]`, {
-            correlationId,
-            aggregateId: msg.aggregateId
-          });
-        } catch (err: any) {
-          failed++;
-          logger.error(`Failed to publish outbox event ${msg.eventType} [msgId: ${msg.id}]: ${err.message}`, {
-            correlationId,
-            retryCount: msg.retryCount + 1
-          });
-          await this.outboxRepo.incrementRetry(msg.id, this.maxRetries, err.message);
+      try {
+        const messages = await this.outboxRepo.claimPending(
+          this.batchSize,
+          this.leaseDurationMs,
+          this.dispatcherId
+        );
+        if (messages.length === 0) {
+          return { dispatched: 0, failed: 0 };
         }
-      }
 
-      return { dispatched, failed };
-    } finally {
-      this.isProcessing = false;
-    }
+        logger.info(`Claimed ${messages.length} pending outbox messages for dispatch`);
+
+        for (const msg of messages) {
+          if (this.isStopping) {
+            // Drain check: do not start new message dispatches after stop() is requested
+            break;
+          }
+          const correlationId = (msg.metadata?.correlationId as string) || "corr-unknown";
+
+          try {
+            await this.publishMessage(msg, correlationId);
+            await this.outboxRepo.markDispatched(msg.id);
+            dispatched++;
+            logger.info(`Successfully dispatched outbox event ${msg.eventType} [msgId: ${msg.id}]`, {
+              correlationId,
+              aggregateId: msg.aggregateId
+            });
+          } catch (err: any) {
+            failed++;
+            logger.error(`Failed to publish outbox event ${msg.eventType} [msgId: ${msg.id}]: ${err.message}`, {
+              correlationId,
+              retryCount: msg.retryCount + 1
+            });
+            await this.outboxRepo.incrementRetry(msg.id, this.maxRetries, err.message);
+          }
+        }
+
+        return { dispatched, failed };
+      } finally {
+        this.isProcessing = false;
+        this.activeDispatchPromise = null;
+      }
+    };
+
+    const promise = run();
+    this.activeDispatchPromise = promise;
+    return promise;
   }
 
   private async publishMessage(msg: OutboxMessage, correlationId: string): Promise<void> {

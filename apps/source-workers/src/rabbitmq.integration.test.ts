@@ -50,7 +50,7 @@ describe("RabbitMQ Worker Broker Integration Tests", () => {
     }
   });
 
-  test("1. Connect to RabbitMQ broker and verify publisher confirm channel", { skip: true }, async (t) => {
+  test("1. Connect to RabbitMQ broker and verify publisher confirm channel", async (t) => {
     if (!isAvailable || !client) {
       t.skip("RabbitMQ broker is offline in this environment");
       return;
@@ -59,7 +59,7 @@ describe("RabbitMQ Worker Broker Integration Tests", () => {
     assert.strictEqual(health.status, "UP");
   });
 
-  test("2. Declare durable direct exchange and discovery source-check work queue", { skip: true }, async (t) => {
+  test("2. Declare durable direct exchange and discovery source-check work queue", async (t) => {
     if (!isAvailable || !client) {
       t.skip("RabbitMQ broker is offline in this environment");
       return;
@@ -68,7 +68,7 @@ describe("RabbitMQ Worker Broker Integration Tests", () => {
     assert.strictEqual(health.status, "UP");
   });
 
-  test("3. Publish job with publisher confirms and consume with explicit acknowledgement", { skip: true }, async (t) => {
+  test("3. Publish job with publisher confirms and consume with explicit acknowledgement", async (t) => {
     if (!isAvailable || !client) {
       t.skip("RabbitMQ broker is offline in this environment");
       return;

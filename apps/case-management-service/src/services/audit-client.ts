@@ -4,7 +4,7 @@ import { createLogger } from "@nijakavach/logger";
 const logger = createLogger("cases-audit-client");
 
 export interface AuditEventParams {
-  actorType: "USER" | "SYSTEM_WORKER" | "SYSTEM_DAEMON" | "COMPLIANCE_OPERATOR";
+  actorType: "USER" | "SYSTEM_WORKER" | "SYSTEM_DAEMON" | "COMPLIANCE_OPERATOR" | "COMPLIANCE_OFFICER";
   actorId: string;
   action: string;
   entityType?: string;
@@ -12,7 +12,15 @@ export interface AuditEventParams {
   correlationId: string;
   payloadDigestSha256?: string;
   metadata?: Record<string, unknown>;
-  outcome?: "SUCCESS" | "FAILURE";
+  outcome?: "SUCCESS" | "DENIED" | "FAILURE";
+}
+
+function normalizeAuditActorType(
+  actorType: AuditEventParams["actorType"]
+): "USER" | "SYSTEM_DAEMON" | "COMPLIANCE_OFFICER" {
+  if (actorType === "SYSTEM_WORKER") return "SYSTEM_DAEMON";
+  if (actorType === "COMPLIANCE_OPERATOR") return "COMPLIANCE_OFFICER";
+  return actorType;
 }
 
 export interface IAuditClient {
@@ -42,7 +50,7 @@ export class HttpAuditClient implements IAuditClient {
           "X-Correlation-Id": params.correlationId
         },
         body: JSON.stringify({
-          actorType: params.actorType,
+          actorType: normalizeAuditActorType(params.actorType),
           actorId: params.actorId,
           action: params.action,
           entityType: params.entityType || "exposure_case",
@@ -55,10 +63,12 @@ export class HttpAuditClient implements IAuditClient {
       });
 
       if (!res.ok) {
+        const errorBody = await res.text().catch(() => "");
         logger.warn("Audit service returned non-OK status", {
           status: res.status,
           action: params.action,
-          entityId: params.entityId
+          entityId: params.entityId,
+          errorBody
         });
       }
     } catch (err: any) {

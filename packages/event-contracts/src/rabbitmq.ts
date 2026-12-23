@@ -10,6 +10,9 @@ export const RabbitMQTopology = {
 
   QUEUE_DISCOVERY_SOURCE_CHECK: "jobs.discovery.source-check",
   QUEUE_DISCOVERY_RETRY: "jobs.discovery.retry",
+  QUEUE_DISCOVERY_RETRY_1S: "jobs.discovery.retry.1s",
+  QUEUE_DISCOVERY_RETRY_5S: "jobs.discovery.retry.5s",
+  QUEUE_DISCOVERY_RETRY_30S: "jobs.discovery.retry.30s",
   QUEUE_DISCOVERY_FAILED: "jobs.discovery.failed",
   QUEUE_REMOVAL_SUBMIT: "jobs.removal.submit",
   QUEUE_REMOVAL_FAILED: "jobs.removal.failed",
@@ -18,6 +21,9 @@ export const RabbitMQTopology = {
 
   ROUTING_KEY_DISCOVERY_SOURCE_CHECK: "discovery.source-check",
   ROUTING_KEY_DISCOVERY_RETRY: "discovery.retry",
+  ROUTING_KEY_DISCOVERY_RETRY_1S: "discovery.retry.1s",
+  ROUTING_KEY_DISCOVERY_RETRY_5S: "discovery.retry.5s",
+  ROUTING_KEY_DISCOVERY_RETRY_30S: "discovery.retry.30s",
   ROUTING_KEY_DISCOVERY_FAILED: "discovery.failed",
   ROUTING_KEY_REMOVAL_SUBMIT: "removal.submit",
   ROUTING_KEY_REMOVAL_FAILED: "removal.failed"
@@ -146,8 +152,29 @@ export class RabbitMQClient {
       RabbitMQTopology.ROUTING_KEY_DISCOVERY_SOURCE_CHECK
     );
 
-    // 5. Discovery retry queue with DLX routing back to work exchange
+    // 5. Discovery retry topology: fixed-TTL bucket queues prevent head-of-line blocking
+    // while retaining queue-level durability and dead-letter routing back to the work queue.
     await this.channel.assertExchange(RabbitMQTopology.EXCHANGE_DISCOVERY_RETRY, "direct", { durable: true });
+
+    const retryBuckets = [
+      { queue: RabbitMQTopology.QUEUE_DISCOVERY_RETRY_1S, routingKey: RabbitMQTopology.ROUTING_KEY_DISCOVERY_RETRY_1S, ttlMs: 1000 },
+      { queue: RabbitMQTopology.QUEUE_DISCOVERY_RETRY_5S, routingKey: RabbitMQTopology.ROUTING_KEY_DISCOVERY_RETRY_5S, ttlMs: 5000 },
+      { queue: RabbitMQTopology.QUEUE_DISCOVERY_RETRY_30S, routingKey: RabbitMQTopology.ROUTING_KEY_DISCOVERY_RETRY_30S, ttlMs: 30000 }
+    ];
+
+    for (const bucket of retryBuckets) {
+      await this.channel.assertQueue(bucket.queue, {
+        durable: true,
+        arguments: {
+          "x-message-ttl": bucket.ttlMs,
+          "x-dead-letter-exchange": RabbitMQTopology.EXCHANGE_JOBS_DIRECT,
+          "x-dead-letter-routing-key": RabbitMQTopology.ROUTING_KEY_DISCOVERY_SOURCE_CHECK
+        }
+      });
+      await this.channel.bindQueue(bucket.queue, RabbitMQTopology.EXCHANGE_DISCOVERY_RETRY, bucket.routingKey);
+    }
+
+    // Legacy single retry queue kept declared for backward compatibility
     await this.channel.assertQueue(RabbitMQTopology.QUEUE_DISCOVERY_RETRY, {
       durable: true,
       arguments: {
@@ -177,11 +204,18 @@ export class RabbitMQClient {
 
     const content = Buffer.from(JSON.stringify(payload));
     const messageId = options?.messageId || crypto.randomUUID();
+    // Route into fixed-TTL bucket queues to eliminate head-of-line blocking
+    const routingKey =
+      delayMs <= 2000
+        ? RabbitMQTopology.ROUTING_KEY_DISCOVERY_RETRY_1S
+        : delayMs <= 10000
+          ? RabbitMQTopology.ROUTING_KEY_DISCOVERY_RETRY_5S
+          : RabbitMQTopology.ROUTING_KEY_DISCOVERY_RETRY_30S;
 
     return new Promise<boolean>((resolve, reject) => {
       this.channel.publish(
         RabbitMQTopology.EXCHANGE_DISCOVERY_RETRY,
-        RabbitMQTopology.ROUTING_KEY_DISCOVERY_RETRY,
+        routingKey,
         content,
         {
           persistent: true,
@@ -189,7 +223,6 @@ export class RabbitMQClient {
           contentEncoding: "utf-8",
           correlationId,
           messageId,
-          expiration: String(delayMs),
           timestamp: Date.now()
         },
         (err: any) => {

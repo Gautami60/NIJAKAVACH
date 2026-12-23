@@ -131,7 +131,7 @@ describe("Source Registry PostgreSQL Persistence & Integration Tests", () => {
 
     const sourceRepo = new PostgresSourceRepository(pool);
     const outboxRepo = new PostgresOutboxRepository(pool);
-    const testId = "s9999999-9999-4999-a999-999999999999";
+    const testId = "99999999-9999-4999-a999-999999999999";
     const testSlug = "rollback-test-source";
 
     // Attempt transaction that throws midway
@@ -190,8 +190,11 @@ describe("Source Registry PostgreSQL Persistence & Integration Tests", () => {
     }
 
     const sourceRepo = new PostgresSourceRepository(pool);
-    const testId = "s8888888-8888-4888-a888-888888888888";
+    const testId = "88888888-8888-4888-a888-888888888888";
     const testSlug = "karnataka-b2b-registry";
+
+    // Clean up any leftover row from previous run to keep test repeatable
+    await pool.query("DELETE FROM sources.sources WHERE id = $1 OR slug = $2;", [testId, testSlug]);
 
     // Create source
     const created = await sourceRepo.create({
@@ -221,7 +224,7 @@ describe("Source Registry PostgreSQL Persistence & Integration Tests", () => {
     await assert.rejects(
       async () => {
         await sourceRepo.create({
-          id: "s8888888-8888-4888-a888-888888888889",
+          id: "88888888-8888-4888-a888-888888888889",
           name: "Different Name Duplicate Slug",
           slug: testSlug,
           displayName: "Duplicate",
@@ -249,7 +252,7 @@ describe("Source Registry PostgreSQL Persistence & Integration Tests", () => {
     const capRepo = new PostgresSourceCapabilityRepository(pool);
     const evRepo = new PostgresSourceEvidenceRepository(pool);
 
-    const sourceId = "s8888888-8888-4888-a888-888888888888";
+    const sourceId = "88888888-8888-4888-a888-888888888888";
 
     // Add capability
     const cap = await capRepo.create({
@@ -300,11 +303,15 @@ describe("Source Registry PostgreSQL Persistence & Integration Tests", () => {
 
     const healthRepo = new PostgresSourceHealthRepository(pool);
     const procRepo = new PostgresSourceRemovalProcedureRepository(pool);
-    const sourceId = "s8888888-8888-4888-a888-888888888888";
+    const sourceId = "88888888-8888-4888-a888-888888888888";
+
+    // Clean up any leftover row from previous run to keep test repeatable
+    await pool.query("DELETE FROM sources.source_health_records WHERE id = $1;", ["a8888888-8888-4888-a888-888888888881"]);
+    await pool.query("DELETE FROM sources.source_removal_procedures WHERE id = $1;", ["b8888888-8888-4888-a888-888888888881"]);
 
     // Record health probe
     const h = await healthRepo.create({
-      id: "h8888888-8888-4888-d888-888888888881",
+      id: "a8888888-8888-4888-a888-888888888881",
       sourceId,
       latencyMs: 120,
       httpStatus: 200,
@@ -318,7 +325,7 @@ describe("Source Registry PostgreSQL Persistence & Integration Tests", () => {
 
     // Record removal procedure
     const proc = await procRepo.create({
-      id: "p8888888-8888-4888-e888-888888888881",
+      id: "b8888888-8888-4888-a888-888888888881",
       sourceId,
       submissionMethod: SourceSubmissionMethod.WEB_FORM,
       officialRequestUrl: "https://b2b.karnataka.gov.in/privacy/opt-out",

@@ -39,12 +39,14 @@ describe("Audit PostgreSQL Persistence & Integration Tests", () => {
     }
   });
 
-  test("1. PostgreSQL connectivity check and audit_svc_role authentication", { skip: !isPostgresAvailable }, async () => {
+  test("1. PostgreSQL connectivity check and audit_svc_role authentication", async (t) => {
+    if (!isPostgresAvailable) { t.skip("PostgreSQL offline"); return; }
     const health = await checkDatabaseHealth(pool!);
     assert.strictEqual(health.isHealthy, true, "Database should be reachable");
   });
 
-  test("2. Least-privilege role boundaries: audit_svc_role cannot access identity or user_consent schemas", { skip: !isPostgresAvailable }, async () => {
+  test("2. Least-privilege role boundaries: audit_svc_role cannot access identity or user_consent schemas", async (t) => {
+    if (!isPostgresAvailable) { t.skip("PostgreSQL offline"); return; }
     let crossSchemaBlocked = false;
     try {
       await pool!.query("SELECT * FROM identity.accounts LIMIT 1;");
@@ -54,14 +56,16 @@ describe("Audit PostgreSQL Persistence & Integration Tests", () => {
     assert.strictEqual(crossSchemaBlocked, true, "audit_svc_role must be denied access to identity schema");
   });
 
-  test("3. Migrator verifies schema readiness, enforces advisory locks, and tracks versions in audit.schema_migrations", { skip: !isPostgresAvailable }, async () => {
+  test("3. Migrator verifies schema readiness, enforces advisory locks, and tracks versions in audit.schema_migrations", async (t) => {
+    if (!isPostgresAvailable) { t.skip("PostgreSQL offline"); return; }
     const migrator = new AuditMigrator(pool!);
     const result = await migrator.migrate();
     assert.ok(Array.isArray(result.applied));
     assert.ok(Array.isArray(result.skipped));
   });
 
-  test("4. Append-only ledger persistence and cryptographic hash chain verification", { skip: !isPostgresAvailable }, async () => {
+  test("4. Append-only ledger persistence and cryptographic hash chain verification", async (t) => {
+    if (!isPostgresAvailable) { t.skip("PostgreSQL offline"); return; }
     const auditRepo = new PostgresAuditEventRepository(pool!);
 
     const entry1 = await auditRepo.append({

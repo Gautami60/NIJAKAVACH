@@ -18,14 +18,15 @@ export class AuditMigrator {
   constructor(private pool: Pool) {}
 
   async ensureMigrationTable(): Promise<void> {
-    await this.pool.query(`
-      CREATE TABLE IF NOT EXISTS audit.schema_migrations (
-        version VARCHAR(64) PRIMARY KEY,
-        name VARCHAR(256) NOT NULL,
-        checksum VARCHAR(64) NOT NULL DEFAULT '',
-        applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-      );
+    const res = await this.pool.query(`
+      SELECT EXISTS (
+        SELECT FROM information_schema.tables
+        WHERE table_schema = 'audit' AND table_name = 'schema_migrations'
+      ) as exists;
     `);
+    if (!res.rows[0]?.exists) {
+      throw new Error("audit.schema_migrations missing. Run global bootstrap migrations via 'pnpm db:migrate'.");
+    }
   }
 
   async verifyBaselineReadiness(): Promise<boolean> {

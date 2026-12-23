@@ -51,12 +51,14 @@ describe("Discovery Engine PostgreSQL Persistence & Integration Tests", () => {
     }
   });
 
-  test("1. PostgreSQL connectivity check and discovery_svc_role authentication", { skip: !isPostgresAvailable }, async () => {
+  test("1. PostgreSQL connectivity check and discovery_svc_role authentication", async (t) => {
+    if (!isPostgresAvailable) { t.skip("PostgreSQL offline"); return; }
     const health = await checkDatabaseHealth(pool!);
     assert.strictEqual(health.isHealthy, true, "Discovery database should be reachable");
   });
 
-  test("2. Least-privilege role boundaries: discovery_svc_role cannot access identity or user_consent schemas", { skip: !isPostgresAvailable }, async () => {
+  test("2. Least-privilege role boundaries: discovery_svc_role cannot access identity or user_consent schemas", async (t) => {
+    if (!isPostgresAvailable) { t.skip("PostgreSQL offline"); return; }
     let crossSchemaBlocked = false;
     try {
       await pool!.query("SELECT * FROM identity.accounts LIMIT 1;");
@@ -66,14 +68,16 @@ describe("Discovery Engine PostgreSQL Persistence & Integration Tests", () => {
     assert.strictEqual(crossSchemaBlocked, true, "discovery_svc_role must be denied access to identity schema");
   });
 
-  test("3. Migrator verifies schema readiness, enforces advisory locks, and tracks versions in discovery.schema_migrations", { skip: !isPostgresAvailable }, async () => {
+  test("3. Migrator verifies schema readiness, enforces advisory locks, and tracks versions in discovery.schema_migrations", async (t) => {
+    if (!isPostgresAvailable) { t.skip("PostgreSQL offline"); return; }
     const migrator = new DiscoveryMigrator(pool!);
     const result = await migrator.migrate();
     assert.ok(Array.isArray(result.applied));
     assert.ok(Array.isArray(result.skipped));
   });
 
-  test("4. Scan creation, status transitions, and user history queries", { skip: !isPostgresAvailable }, async () => {
+  test("4. Scan creation, status transitions, and user history queries", async (t) => {
+    if (!isPostgresAvailable) { t.skip("PostgreSQL offline"); return; }
     const scanRepo = new PostgresScanRepository(pool!);
     const testScanId = crypto.randomUUID();
     const testUserId = crypto.randomUUID();
@@ -100,10 +104,24 @@ describe("Discovery Engine PostgreSQL Persistence & Integration Tests", () => {
     assert.strictEqual(running?.status, ScanStatus.RUNNING);
   });
 
-  test("5. Source check creation and status updates", { skip: !isPostgresAvailable }, async () => {
+  test("5. Source check creation and status updates", async (t) => {
+    if (!isPostgresAvailable) { t.skip("PostgreSQL offline"); return; }
+    const scanRepo = new PostgresScanRepository(pool!);
     const sourceCheckRepo = new PostgresSourceCheckRepository(pool!);
     const scanId = crypto.randomUUID();
     const sourceId = crypto.randomUUID();
+
+    await scanRepo.create({
+      id: scanId,
+      userId: crypto.randomUUID(),
+      identifierId: crypto.randomUUID(),
+      identifierType: "PHONE_NUMBER",
+      identifierFingerprint: "sha256-test-fingerprint-sc-0000000000000000000000000000000000000",
+      status: ScanStatus.QUEUED,
+      totalSources: 1,
+      completedSources: 0,
+      candidatesFound: 0
+    });
 
     const checks = await sourceCheckRepo.createMany([
       {
@@ -120,11 +138,37 @@ describe("Discovery Engine PostgreSQL Persistence & Integration Tests", () => {
     assert.strictEqual(checks[0]?.status, SourceCheckStatus.QUEUED);
   });
 
-  test("6. Scan result persistence and review status updates", { skip: !isPostgresAvailable }, async () => {
+  test("6. Scan result persistence and review status updates", async (t) => {
+    if (!isPostgresAvailable) { t.skip("PostgreSQL offline"); return; }
+    const scanRepo = new PostgresScanRepository(pool!);
+    const sourceCheckRepo = new PostgresSourceCheckRepository(pool!);
     const resultRepo = new PostgresScanResultRepository(pool!);
     const scanId = crypto.randomUUID();
-    const sourceCheckId = crypto.randomUUID();
     const sourceId = crypto.randomUUID();
+
+    await scanRepo.create({
+      id: scanId,
+      userId: crypto.randomUUID(),
+      identifierId: crypto.randomUUID(),
+      identifierType: "PHONE_NUMBER",
+      identifierFingerprint: "sha256-test-fingerprint-sr-0000000000000000000000000000000000000",
+      status: ScanStatus.RUNNING,
+      totalSources: 1,
+      completedSources: 0,
+      candidatesFound: 0
+    });
+
+    const [createdCheck] = await sourceCheckRepo.createMany([
+      {
+        scanId,
+        sourceId,
+        status: SourceCheckStatus.IN_PROGRESS,
+        attemptCount: 1,
+        maxRetries: 3,
+        diagnosticMetadata: { test: true }
+      }
+    ]);
+    const sourceCheckId = createdCheck!.id;
 
     const result = await resultRepo.create({
       scanId,
@@ -144,7 +188,8 @@ describe("Discovery Engine PostgreSQL Persistence & Integration Tests", () => {
     assert.strictEqual(result.matchStatus, DiscoveryMatchStatus.MATCH_CANDIDATE);
   });
 
-  test("7. Transaction rollback: on error, neither scan nor outbox message persists", { skip: !isPostgresAvailable }, async () => {
+  test("7. Transaction rollback: on error, neither scan nor outbox message persists", async (t) => {
+    if (!isPostgresAvailable) { t.skip("PostgreSQL offline"); return; }
     const scanRepo = new PostgresScanRepository(pool!);
     const outboxRepo = new PostgresOutboxRepository(pool!);
     const scanId = crypto.randomUUID();

@@ -30,14 +30,15 @@ export class SourceRegistryMigrator {
   }
 
   private async ensureMigrationTable(client: PoolClient): Promise<void> {
-    await client.query(`
-      CREATE TABLE IF NOT EXISTS sources.schema_migrations (
-        version VARCHAR(128) PRIMARY KEY,
-        name VARCHAR(256) NOT NULL DEFAULT '',
-        checksum VARCHAR(64) NOT NULL DEFAULT '',
-        applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-      );
+    const res = await client.query(`
+      SELECT EXISTS (
+        SELECT FROM information_schema.tables
+        WHERE table_schema = 'sources' AND table_name = 'schema_migrations'
+      ) as exists;
     `);
+    if (!res.rows[0]?.exists) {
+      throw new Error("sources.schema_migrations missing. Run global bootstrap migrations via 'pnpm db:migrate'.");
+    }
   }
 
   async verifyBaselineReadiness(): Promise<boolean> {
@@ -84,7 +85,8 @@ export class SourceRegistryMigrator {
 
       const appliedSoFar = await this.getAppliedMigrations();
 
-      // Service-owned migration: 003_source_registry_capabilities
+      // Global bootstrap owns DDL execution for 003_source_registry_capabilities.
+      // The restricted runtime role only verifies schema readiness and records verification.
       const sourceSpecificFiles = [
         { version: "003_source_registry_capabilities", file: "003_source_registry_capabilities.sql" }
       ];
@@ -95,36 +97,20 @@ export class SourceRegistryMigrator {
           continue;
         }
 
-        const sqlPath = path.join(this.migrationsDirectory, m.file);
-        if (fs.existsSync(sqlPath)) {
-          const sql = fs.readFileSync(sqlPath, "utf-8");
-          const checksum = crypto.createHash("sha256").update(sql, "utf-8").digest("hex");
-
-          try {
-            await client.query("BEGIN;");
-            await client.query(sql);
-            await client.query(
-              "INSERT INTO sources.schema_migrations (version, name, checksum, applied_at) VALUES ($1, $2, $3, NOW()) ON CONFLICT (version) DO NOTHING;",
-              [m.version, m.file, checksum]
-            );
-            await client.query("COMMIT;");
-            result.applied.push(m.version);
-            logger.info(`Successfully applied source registry migration ${m.version}`);
-          } catch (err: any) {
-            await client.query("ROLLBACK;");
-            logger.error(`Migration ${m.version} failed: ${err.message}`);
-            result.failed = { version: m.version, error: err.message };
-            throw err;
-          }
-        } else {
-          // If file not directly found, record verified baseline entry
-          const checksum = crypto.createHash("sha256").update("sources-baseline", "utf-8").digest("hex");
-          await client.query(
-            "INSERT INTO sources.schema_migrations (version, name, checksum, applied_at) VALUES ($1, $2, $3, NOW()) ON CONFLICT (version) DO NOTHING;",
-            [m.version, m.file, checksum]
-          );
-          result.applied.push(m.version);
+        if (!isReady) {
+          throw new Error("Baseline table 'sources.sources' is missing. Run 'pnpm db:migrate' as database owner.");
         }
+
+        const sqlPath = path.join(this.migrationsDirectory, m.file);
+        const content = fs.existsSync(sqlPath) ? fs.readFileSync(sqlPath, "utf-8") : "sources-baseline";
+        const checksum = crypto.createHash("sha256").update(content, "utf-8").digest("hex");
+
+        await client.query(
+          "INSERT INTO sources.schema_migrations (version, name, checksum, applied_at) VALUES ($1, $2, $3, NOW()) ON CONFLICT (version) DO NOTHING;",
+          [m.version, m.file, checksum]
+        );
+        result.applied.push(m.version);
+        logger.info(`Verified and recorded source registry schema baseline ${m.version}`);
       }
 
       return result;

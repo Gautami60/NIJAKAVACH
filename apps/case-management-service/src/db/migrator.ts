@@ -145,15 +145,27 @@ export class CaseManagementMigrator {
       await client.query("SELECT pg_advisory_lock($1);", [CaseManagementMigrator.ADVISORY_LOCK_ID]);
       logger.info("Acquired advisory lock for case-management-service migrations");
 
-      await client.query(`
-        CREATE TABLE IF NOT EXISTS cases.schema_migrations (
-            id SERIAL PRIMARY KEY,
-            version VARCHAR(64) NOT NULL UNIQUE,
-            applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-            checksum_sha256 VARCHAR(64) NOT NULL
-        );
+      const tableCheck = await client.query(`
+        SELECT EXISTS (
+          SELECT FROM information_schema.tables
+          WHERE table_schema = 'cases' AND table_name = 'schema_migrations'
+        ) AS migrations_exists,
+        EXISTS (
+          SELECT FROM information_schema.tables
+          WHERE table_schema = 'cases' AND table_name = 'exposure_cases'
+        ) AS cases_exists,
+        EXISTS (
+          SELECT FROM information_schema.tables
+          WHERE table_schema = 'cases' AND table_name = 'exposure_observations'
+        ) AS observations_exists;
       `);
 
+      if (!tableCheck.rows[0]?.migrations_exists || !tableCheck.rows[0]?.cases_exists || !tableCheck.rows[0]?.observations_exists) {
+        throw new Error("Cases baseline tables are missing. Run global bootstrap migrations via 'pnpm db:migrate'.");
+      }
+
+      // Global bootstrap owns DDL execution for Migration 008.
+      // The restricted runtime role only verifies schema readiness and records verification.
       for (const step of CASES_DOMAIN_MIGRATIONS) {
         const checkRes = await client.query(
           "SELECT version FROM cases.schema_migrations WHERE version = $1;",
@@ -166,22 +178,12 @@ export class CaseManagementMigrator {
         }
 
         const checksum = crypto.createHash("sha256").update(step.up).digest("hex");
-
-        await client.query("BEGIN;");
-        try {
-          await client.query(step.up);
-          await client.query(
-            "INSERT INTO cases.schema_migrations (version, checksum_sha256) VALUES ($1, $2);",
-            [step.version, checksum]
-          );
-          await client.query("COMMIT;");
-          applied.push(step.version);
-          logger.info(`Applied case management migration: ${step.version} - ${step.description}`);
-        } catch (err: any) {
-          await client.query("ROLLBACK;");
-          logger.error(`Migration ${step.version} failed, rolled back`, { error: err.message });
-          throw err;
-        }
+        await client.query(
+          "INSERT INTO cases.schema_migrations (version, checksum_sha256) VALUES ($1, $2) ON CONFLICT (version) DO NOTHING;",
+          [step.version, checksum]
+        );
+        applied.push(step.version);
+        logger.info(`Verified and recorded case management schema baseline: ${step.version}`);
       }
 
       return { applied, skipped };
